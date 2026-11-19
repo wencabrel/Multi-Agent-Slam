@@ -1,0 +1,23 @@
+name: design_docs_present
+on: [push, pull_request]
+jobs:
+  check:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Every core/*.py must have a matching docs/design/*.md
+        run: |
+          set -euo pipefail
+          ALLOWLIST='(^|/)__init__\.py$|(^|/)types\.py$|(^|/)utils/seed\.py$'
+          missing=0
+          while IFS= read -r f; do
+            stem=$(basename "$f" .py)
+            if echo "$f" | grep -qE "$ALLOWLIST"; then
+              continue
+            fi
+            if [ ! -f "docs/design/${stem}.md" ]; then
+              echo "Missing docs/design/${stem}.md for $f" >&2
+              missing=1
+            fi
+          done < <(find core -name "*.py")
+          exit $missing

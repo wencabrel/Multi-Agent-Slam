@@ -1,0 +1,63 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+*.so
+build/
+dist/
+
+# Env
+.env
+.venv/
+*.conda
+
+# Editor
+.vscode/
+.idea/
+*.swp
+
+# Data — never commit
+data/
+datasets/
+*.bag
+*.pcd
+*.ply
+*.npz
+*.pt
+*.pth
+*.ckpt
+*.onnx
+
+# Upstream clones
+extracted/upstream/
+
+# Outputs
+outputs/
+runs/
+wandb/
+logs/
+checkpoints/
+tensorboard/
+
+# Media
+*.mp4
+*.gif
+*.avi
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Jupyter
+.ipynb_checkpoints/
+*.ipynb
+!notebooks/*.ipynb
+
+# Local
+local_config.yaml
+scratch/
