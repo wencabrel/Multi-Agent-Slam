@@ -10,8 +10,38 @@ candidates:
   sessions:
   - loop1
   - loop2
-  rank: 1
+  tier: A
+  tier_meaning: 'guideline gate: co-located viewpoints (nearest-keyframe shared FOV)'
+  rank_in_tier: 1
   rank_score: 0.4781
+  tier_b_directions: []
+  area_coverage_upper_bound:
+    loop1->loop2:
+      r_max:
+        shared_area: 0.3838
+        shared_area_m2: 441591.0
+        same_side: 0.9297
+        opposite_side: 0.0305
+        oblique: 0.0398
+      robust:
+        shared_area: 0.3563
+        shared_area_m2: 168173.0
+        same_side: 0.973
+        opposite_side: 0.0107
+        oblique: 0.0164
+    loop2->loop1:
+      r_max:
+        shared_area: 0.5279
+        shared_area_m2: 441591.0
+        same_side: 0.9297
+        opposite_side: 0.0305
+        oblique: 0.0398
+      robust:
+        shared_area: 0.4828
+        shared_area_m2: 168173.0
+        same_side: 0.973
+        opposite_side: 0.0107
+        oblique: 0.0164
   passing_directions:
   - loop1->loop2
   - loop2->loop1
@@ -29,14 +59,44 @@ candidates:
   gt_odom_reliable_for_scoring:
     loop1: false
     loop2: true
-  audit_script_git_sha: b0599507dd54fa4b2fff76c2e33ff851591523c4
+  audit_script_git_sha: be7d6282576d825f1eb6e931e08d5ac2ec96832b
 - name: ntu4dradlm_loop2__loop3
   dataset: ntu4dradlm
   sessions:
   - loop2
   - loop3
-  rank: 2
+  tier: A
+  tier_meaning: 'guideline gate: co-located viewpoints (nearest-keyframe shared FOV)'
+  rank_in_tier: 2
   rank_score: 0.292
+  tier_b_directions: []
+  area_coverage_upper_bound:
+    loop2->loop3:
+      r_max:
+        shared_area: 0.2436
+        shared_area_m2: 203724.0
+        same_side: 0.8261
+        opposite_side: 0.0352
+        oblique: 0.1387
+      robust:
+        shared_area: 0.1969
+        shared_area_m2: 68578.0
+        same_side: 0.9369
+        opposite_side: 0.0249
+        oblique: 0.0382
+    loop3->loop2:
+      r_max:
+        shared_area: 0.2759
+        shared_area_m2: 203724.0
+        same_side: 0.8261
+        opposite_side: 0.0352
+        oblique: 0.1387
+      robust:
+        shared_area: 0.2253
+        shared_area_m2: 68578.0
+        same_side: 0.9369
+        opposite_side: 0.0249
+        oblique: 0.0382
   passing_directions:
   - loop3->loop2
   admitted_strict_both_directions: false
@@ -53,4 +113,60 @@ candidates:
   gt_odom_reliable_for_scoring:
     loop2: true
     loop3: true
-  audit_script_git_sha: b0599507dd54fa4b2fff76c2e33ff851591523c4
+  audit_script_git_sha: be7d6282576d825f1eb6e931e08d5ac2ec96832b
+- name: ntu4dradlm_loop1__loop3
+  dataset: ntu4dradlm
+  sessions:
+  - loop1
+  - loop3
+  tier: B
+  tier_meaning: 'reverse/oblique viewpoint: shared observed area, not same side (ADR
+    0007); report separately, never pooled with tier A'
+  rank_in_tier: 1
+  rank_score: 0.0
+  tier_b_directions:
+  - loop1->loop3
+  - loop3->loop1
+  area_coverage_upper_bound:
+    loop1->loop3:
+      r_max:
+        shared_area: 0.3859
+        shared_area_m2: 443986.0
+        same_side: 0.1538
+        opposite_side: 0.3472
+        oblique: 0.499
+      robust:
+        shared_area: 0.3524
+        shared_area_m2: 166364.0
+        same_side: 0.0576
+        opposite_side: 0.3562
+        oblique: 0.5862
+    loop3->loop1:
+      r_max:
+        shared_area: 0.6013
+        shared_area_m2: 443986.0
+        same_side: 0.1538
+        opposite_side: 0.3472
+        oblique: 0.499
+      robust:
+        shared_area: 0.5464
+        shared_area_m2: 166364.0
+        same_side: 0.0576
+        opposite_side: 0.3562
+        oblique: 0.5862
+  passing_directions: []
+  admitted_strict_both_directions: false
+  overlap:
+    loop1->loop3:
+      spatial: 0.2529
+      median_shared_fov: 0.0
+    loop3->loop1:
+      spatial: 0.4525
+      median_shared_fov: 0.0
+  pose_source_audit_only:
+    loop1: GPS ENU keyframes, heading from direction of travel (gt_odom failed alignment)
+    loop3: gt_odom aligned SE(2) to GPS ENU
+  gt_odom_reliable_for_scoring:
+    loop1: false
+    loop3: true
+  audit_script_git_sha: be7d6282576d825f1eb6e931e08d5ac2ec96832b
