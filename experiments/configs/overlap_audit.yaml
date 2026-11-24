@@ -25,3 +25,8 @@ datasets:
     r_max_m: 120.0              # ADR 0006 §3 (p95 of observed Range)
     # Only trajectories with /ublox/fix can be placed in the shared frame.
     trajectories: [loop1, loop2, loop3]
+
+coverage:                       # fov_geometry.md decision 7, ADR 0007 (supplementary; tier B)
+  min_shared_area: 0.2          # same bar as the guideline's spatial gate
+  robustness_r_max_m: 50.0      # result must also hold without far, sparse returns
+  max_same_side_fraction: 0.5   # tier B = shared space seen mostly NOT from the same side

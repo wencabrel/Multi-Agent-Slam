@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from core.geom.fov import FovCone, cone_samples, shared_fov_fraction, wrap_angle
+from core.geom.fov import FovCone, cone_samples, in_cone, shared_fov_fraction, wrap_angle
 
 # WGS84 ellipsoid (NIMA TR8350.2).
 _WGS84_A = 6378137.0
@@ -179,3 +179,90 @@ def directional_overlap(
         heading_delta=heading,
         shared_fov=fov,
     )
+
+
+# --------------------------------------------------------------------------- area coverage
+# fov_geometry.md decision 7 (ADR 0007): supplementary metric, upper bound (no occlusion,
+# no reflectivity). Never replaces the guideline's nearest-keyframe gate.
+
+
+@dataclass
+class Coverage:
+    origin: np.ndarray  # [2] world xy of the lower corner of cell (0, 0)
+    resolution: float  # metres per cell
+    seen: np.ndarray = field(repr=False)  # [H, W] bool
+    view_sum: np.ndarray = field(repr=False)  # [H, W, 2] summed unit viewing directions
+
+    @property
+    def area_m2(self) -> float:
+        return float(self.seen.sum()) * self.resolution**2
+
+
+def common_grid(pose_sets: list[np.ndarray], r_max: float, resolution: float):
+    """Grid (origin, shape) covering every cone of every pose set."""
+    xy = np.vstack([np.asarray(p, np.float64)[:, :2] for p in pose_sets])
+    pad = r_max + 4.0 * resolution
+    origin = xy.min(0) - pad
+    shape = tuple(int(n) for n in np.ceil((xy.max(0) + pad - origin) / resolution))
+    return origin, shape
+
+
+def coverage_grid(
+    poses: np.ndarray, cone: FovCone, resolution: float, origin: np.ndarray, shape: tuple
+) -> Coverage:
+    """Union of FOV cones of `poses` [K, 3] on the given grid, with per-cell summed unit
+    viewing direction (sensor -> cell centre); each keyframe counts a cell at most once."""
+    poses = np.asarray(poses, np.float64)
+    origin = np.asarray(origin, np.float64)
+    shape = tuple(int(n) for n in shape)
+    seen = np.zeros(shape, bool)
+    vsum = np.zeros(shape + (2,), np.float32)
+    # Exact rasterization: test every cell centre in the cone's bounding box against the
+    # cone (rotating a sample lattice onto the grid would leave aliasing holes).
+    n = int(np.ceil(cone.r_max / resolution)) + 1
+    off = np.stack(np.meshgrid(np.arange(-n, n + 1), np.arange(-n, n + 1), indexing="ij"), -1)
+    off = off.reshape(-1, 2)
+    for pose in poses:
+        base = np.floor((pose[:2] - origin) / resolution).astype(np.int64)
+        ij = base + off
+        if ij.min() < 0 or np.any(ij >= np.asarray(shape)):
+            raise ValueError("cone falls outside the grid; build it with common_grid()")
+        centres = (ij + 0.5) * resolution + origin
+        inside = in_cone(centres, pose, cone)
+        ij, centres = ij[inside], centres[inside]
+        seen[ij[:, 0], ij[:, 1]] = True
+        d = centres - pose[:2]
+        nrm = np.linalg.norm(d, axis=1, keepdims=True)
+        d = np.divide(d, nrm, out=np.zeros_like(d), where=nrm > 0)
+        vsum[ij[:, 0], ij[:, 1]] += d.astype(np.float32)  # ij unique per pose
+    return Coverage(origin=origin, resolution=resolution, seen=seen, view_sum=vsum)
+
+
+def shared_coverage(a: Coverage, b: Coverage) -> dict:
+    """shared_area = |A ∩ B| / |A|, and how the shared cells were viewed (A vs B mean
+    viewing direction cosine c): same side c > 0.5, opposite c < -0.5, else oblique."""
+    if (
+        a.seen.shape != b.seen.shape
+        or not np.allclose(a.origin, b.origin)
+        or a.resolution != b.resolution
+    ):
+        raise ValueError("coverages must share one grid")
+    both = a.seen & b.seen
+    n_a, n_both = int(a.seen.sum()), int(both.sum())
+    out = {
+        "shared_area": n_both / n_a if n_a else 0.0,
+        "shared_area_m2": n_both * a.resolution**2,
+        "same_side": None,
+        "opposite_side": None,
+        "oblique": None,
+    }
+    if n_both:
+        ua, ub = a.view_sum[both].astype(np.float64), b.view_sum[both].astype(np.float64)
+        na, nb = np.linalg.norm(ua, axis=1), np.linalg.norm(ub, axis=1)
+        ok = (na > 0) & (nb > 0)  # a cell seen symmetrically has no mean direction
+        cosang = (ua[ok] * ub[ok]).sum(1) / (na[ok] * nb[ok])
+        if len(cosang):
+            out["same_side"] = float(np.mean(cosang > 0.5))
+            out["opposite_side"] = float(np.mean(cosang < -0.5))
+            out["oblique"] = float(np.mean(np.abs(cosang) <= 0.5))
+    return out

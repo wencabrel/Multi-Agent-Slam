@@ -113,3 +113,61 @@ def test_partial_overlap_fraction():
     r = directional_overlap(a, b, 10.0, CONE, 2.0)
     # A poses with x >= 140 are within 10 m of B's first pose: 60 of 200.
     assert r.spatial == pytest.approx(60 / 200)
+
+
+# --------------------------------------------------------------------- area coverage
+
+from core.geom.trajectory_overlap import common_grid, coverage_grid, shared_coverage  # noqa: E402
+
+SMALL = FovCone(hfov_rad=np.deg2rad(120.0), r_max=30.0)
+
+
+def _cov(*pose_sets, res=1.0):
+    origin, shape = common_grid(list(pose_sets), SMALL.r_max, res)
+    return [coverage_grid(p, SMALL, res, origin, shape) for p in pose_sets]
+
+
+def test_coverage_single_pose_area_matches_sector():
+    (c,) = _cov(np.array([[0.0, 0.0, 0.3]]), res=0.25)
+    assert c.area_m2 == pytest.approx(SMALL.area, rel=0.02)
+
+
+def test_coverage_identical_is_full_same_side():
+    a = _line(100)
+    ca, cb = _cov(a, a.copy())
+    r = shared_coverage(ca, cb)
+    assert r["shared_area"] == 1.0 and r["same_side"] == pytest.approx(1.0)
+
+
+def test_coverage_reverse_traversal_shared_but_opposite():
+    a = _line(200)  # driving +x along y = 0
+    b = a[::-1].copy()
+    b[:, 1] += 4.0  # other lane
+    b[:, 2] = np.pi  # driving -x
+    ca, cb = _cov(a, b)
+    r = shared_coverage(ca, cb)
+    # Nearest-keyframe shared FOV is ~0 for this pair (test above), but most of the
+    # observed area is common and none of it is seen from the same side. Cells near the
+    # road are seen head-on from opposite ends (opposite side); cells far to the side are
+    # dominated by the shared lateral component (oblique).
+    assert r["shared_area"] > 0.6
+    assert r["same_side"] == 0.0
+    near = np.zeros_like(ca.seen)
+    yc = (np.arange(ca.seen.shape[1]) + 0.5) * ca.resolution + ca.origin[1]
+    near[:, np.abs(yc - 2.0) < 3.0] = True
+    ca.seen &= near
+    cb.seen &= near
+    assert shared_coverage(ca, cb)["opposite_side"] > 0.95
+
+
+def test_coverage_far_apart_is_zero():
+    ca, cb = _cov(_line(50), _line(50, offset=(0.0, 1000.0)))
+    r = shared_coverage(ca, cb)
+    assert r["shared_area"] == 0.0 and r["same_side"] is None
+
+
+def test_coverage_requires_common_grid():
+    (ca,) = _cov(_line(10))
+    (cb,) = _cov(_line(10, offset=(500.0, 0.0)))
+    with pytest.raises(ValueError):
+        shared_coverage(ca, cb)
