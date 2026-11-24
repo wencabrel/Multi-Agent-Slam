@@ -1,0 +1,129 @@
+"""Verify a downloaded dataset exists and is readable; write a BEV smoke PNG.
+
+Usage: python scripts/verify_dataset.py --dataset {ntu4dradlm,tj4dradset} --data-root data/<dir>
+
+Reports observed counts. It does NOT assert paper frame counts: the paper's
+per-trajectory counts are not in GUIDELINE.md, so none are invented here.
+Exits non-zero on any missing/corrupt file (GUIDELINE.md §8.6: fail loudly).
+"""
+
+import argparse
+import sys
+from pathlib import Path
+
+import numpy as np
+
+NTU_TRAJ_BAGS = {
+    "cp": 1,
+    "garden": 2,
+    "loop1": 4,
+    "loop2": 3,
+    "loop3": 2,
+    "nyl": 2,
+}  # minimum number of full-size bags; extra short tail bags are allowed
+NTU_RADAR_TOPIC = "/radar_enhanced_pcl"  # only radar cloud topic in every trajectory
+NTU_RAW_TOPIC = "/radar_pcl"  # absent in cp and nyl
+NTU_CHANNELS = ["Doppler", "Range", "Power", "Alpha", "Beta"]
+TJ_COLS = ["X", "Y", "Z", "V_r", "Range", "Power", "Alpha", "Beta"]  # repo README
+
+
+def fail(msg: str) -> None:
+    print(f"FAIL: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def need(path: Path) -> Path:
+    if not path.exists():
+        fail(f"missing {path} - download it first (see scripts/download_*.sh)")
+    return path
+
+
+def bev_png(xy: np.ndarray, title: str, out: Path) -> None:
+    try:
+        import matplotlib
+
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+    except ImportError:
+        fail("matplotlib not installed: pip install matplotlib==3.8.2")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    fig, ax = plt.subplots(figsize=(6, 6))
+    ax.scatter(xy[:, 1], xy[:, 0], s=1)
+    ax.set_xlabel("y (m)")
+    ax.set_ylabel("x (m, forward)")
+    ax.set_title(title)
+    ax.set_aspect("equal")
+    fig.savefig(out, dpi=120)
+    plt.close(fig)
+    print(f"wrote {out}")
+
+
+def verify_ntu(root: Path, out_dir: Path) -> None:
+    try:
+        from rosbags.rosbag1 import Reader
+        from rosbags.typesys import Stores, get_typestore
+    except ImportError:
+        fail("rosbags not installed: pip install rosbags==0.9.22")
+    ts = get_typestore(Stores.ROS1_NOETIC)
+    for f in ["calib/calib_radar_to_imu.txt", "calib/calib_radar_to_rgb.txt"]:
+        need(root / f)
+    first_xy = None
+    for traj, min_bags in NTU_TRAJ_BAGS.items():
+        d = need(root / traj)
+        bags = sorted(d.glob("*.bag"))
+        if len(bags) < min_bags:
+            fail(f"{traj}: found {len(bags)} bags, expected >= {min_bags}")
+        gt = need(d / "gt_odom.txt")
+        n_gt = sum(1 for ln in gt.read_text().splitlines() if ln and not ln.startswith("#"))
+        n_radar = 0
+        n_raw = 0
+        for b in bags:
+            with Reader(b) as r:
+                conns = [c for c in r.connections if c.topic == NTU_RADAR_TOPIC]
+                if not conns:
+                    fail(f"{b}: no {NTU_RADAR_TOPIC} topic")
+                n_radar += sum(c.msgcount for c in conns)
+                n_raw += sum(c.msgcount for c in r.connections if c.topic == NTU_RAW_TOPIC)
+                if first_xy is None:
+                    for c, _, raw in r.messages(connections=conns):
+                        m = ts.deserialize_ros1(raw, c.msgtype)
+                        names = [ch.name for ch in m.channels]
+                        if names != NTU_CHANNELS:
+                            fail(f"{b}: channels {names} != {NTU_CHANNELS}")
+                        first_xy = np.array([[p.x, p.y] for p in m.points])
+                        break
+        print(f"{traj}: {len(bags)} bags, {n_radar} {NTU_RADAR_TOPIC} frames ({n_raw} {NTU_RAW_TOPIC}), {n_gt} gt poses")
+    bev_png(first_xy, f"NTU4DRadLM {NTU_RADAR_TOPIC} frame 0", out_dir / "ntu4dradlm.png")
+
+
+def verify_tj(root: Path, out_dir: Path) -> None:
+    tr = need(root / "training")
+    ids = sorted(p.stem for p in need(tr / "velodyne").glob("*.bin"))
+    calib = {p.stem for p in need(tr / "calib").glob("*.txt")}
+    if set(ids) != calib:
+        fail("velodyne and calib frame ids differ")
+    for p in ids:
+        sz = (tr / "velodyne" / f"{p}.bin").stat().st_size
+        if sz == 0 or sz % (8 * 4):
+            fail(f"velodyne/{p}.bin size {sz} is not a multiple of 8 float32")
+    n_label = len(list(need(tr / "label_2").glob("*.txt")))
+    for name in ["train", "val", "test", "trainval"]:
+        need(root / "ImageSets" / f"{name}.txt")
+    pts = np.fromfile(tr / "velodyne" / f"{ids[0]}.bin", dtype=np.float32).reshape(-1, 8)
+    print(f"tj4dradset: {len(ids)} frames, {n_label} labels, columns {TJ_COLS}")
+    bev_png(pts[:, :2], f"TJ4DRadSet velodyne/{ids[0]}", out_dir / "tj4dradset.png")
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--dataset", required=True, choices=["ntu4dradlm", "tj4dradset"])
+    ap.add_argument("--data-root", required=True, type=Path)
+    ap.add_argument("--out-dir", type=Path, default=Path("outputs/dataset_verify"))
+    a = ap.parse_args()
+    need(a.data_root)
+    {"ntu4dradlm": verify_ntu, "tj4dradset": verify_tj}[a.dataset](a.data_root, a.out_dir)
+    print("OK")
+
+
+if __name__ == "__main__":
+    main()
