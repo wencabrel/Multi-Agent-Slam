@@ -32,16 +32,22 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from core.geom.fov import FovCone, wrap_angle  # noqa: E402
 from core.geom.trajectory_overlap import (  # noqa: E402
     common_grid,
-    coverage_grid,
     directional_overlap,
-    shared_coverage,
+    shared_sparse_coverage,
+    sparse_coverage_grid,
     fit_se2,
     geodetic_to_enu,
     interp_positions,
     keyframes_by_distance,
     yaw_from_quat_xyzw,
 )
-from core.pipeline.datasets.reference import GpsTrack, read_gt_odom, read_ntu_gps  # noqa: E402
+from core.pipeline.datasets.reference import (  # noqa: E402
+    SNAIL_XT32_TO_FORWARD_YAW,
+    GpsTrack,
+    read_gt_odom,
+    read_ntu_gps,
+    read_snail_full_traj,
+)
 
 
 class AuditError(RuntimeError):
@@ -88,6 +94,43 @@ def load_gps_cached(traj_dir: Path, cache_dir: Path) -> GpsTrack:
     return g
 
 
+def yaw_vs_motion_deg(xy: np.ndarray, yaw: np.ndarray, kf: np.ndarray, min_step: float) -> float:
+    """Median |heading - direction of travel| (deg) over keyframes moving >= min_step."""
+    step = np.diff(xy[kf], axis=0)
+    moving = np.hypot(step[:, 0], step[:, 1]) >= min_step
+    if not moving.any():
+        raise AuditError("trajectory never moves; cannot check heading")
+    err = np.abs(wrap_angle(yaw[kf[:-1]] - np.arctan2(step[:, 1], step[:, 0])))[moving]
+    return float(np.degrees(np.median(err)))
+
+
+def prepare_snail_trajectory(seq: str, root: Path, cfg: dict) -> dict:
+    """SNAIL full_trajs (UTM 50N, already one shared frame); heading = yaw(XT32) - 90 deg
+    (fov_geometry.md "SNAIL Radar audit decisions")."""
+    al = cfg["alignment"]
+    ref = read_snail_full_traj(root / "full_trajs" / seq / "utm50r_T_xt32.txt")
+    xy = ref.xyz[:, :2]
+    yaw = wrap_angle(yaw_from_quat_xyzw(ref.quat_xyzw) + SNAIL_XT32_TO_FORWARD_YAW)
+    kf = keyframes_by_distance(xy, cfg["keyframe_spacing_m"])
+    yaw_med_deg = yaw_vs_motion_deg(xy, yaw, kf, al["yaw_check_min_step_m"])
+    info = {
+        "n_reference_poses": int(len(ref.t)),
+        "path_length_m": float(np.hypot(*np.diff(xy, axis=0).T).sum()),
+        "duration_s": float(ref.t[-1] - ref.t[0]),
+        "yaw_vs_motion_median_deg": yaw_med_deg,
+        "n_keyframes": int(len(kf)),
+        "pose_source": "SNAIL full_trajs PGO, UTM 50N (authors: horizontal within 0.15 m)",
+        "gt_odom_reliable_for_scoring": True,
+        "warnings": [],
+        "problems": [],
+    }
+    if yaw_med_deg > al["max_yaw_motion_deg"]:
+        info["problems"].append(
+            f"heading disagrees with direction of motion (median {yaw_med_deg:.1f} deg)"
+        )
+    return {"info": info, "poses": np.c_[xy[kf], yaw[kf]], "track_xy": xy}
+
+
 def prepare_ntu_trajectory(name: str, root: Path, gps: GpsTrack, origin, cfg: dict) -> dict:
     """Align one trajectory's gt_odom to GPS ENU; run validity checks; build keyframes."""
     al = cfg["alignment"]
@@ -108,11 +151,7 @@ def prepare_ntu_trajectory(name: str, root: Path, gps: GpsTrack, origin, cfg: di
     yaw = yaw_from_quat_xyzw(ref.quat_xyzw)
     kf = keyframes_by_distance(ref.xyz[:, :2], cfg["keyframe_spacing_m"])
     # Yaw sanity in the gt_odom frame itself (independent of GPS): heading vs motion.
-    step = np.diff(ref.xyz[kf, :2], axis=0)
-    moving = np.hypot(step[:, 0], step[:, 1]) >= al["yaw_check_min_step_m"]
-    motion_dir = np.arctan2(step[:, 1], step[:, 0])
-    yaw_err = np.abs(wrap_angle(yaw[kf[:-1]] - motion_dir))[moving]
-    yaw_med_deg = float(np.degrees(np.median(yaw_err)))
+    yaw_med_deg = yaw_vs_motion_deg(ref.xyz[:, :2], yaw, kf, al["yaw_check_min_step_m"])
 
     xy_aligned = fit.apply(ref.xyz[:, :2])
     path_len = float(np.hypot(*np.diff(ref.xyz[:, :2], axis=0).T).sum())
@@ -283,7 +322,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    ap.add_argument("--dataset", required=True, choices=["ntu4dradlm"])
+    ap.add_argument("--dataset", required=True, choices=["ntu4dradlm", "snail_radar"])
     ap.add_argument("--data-root", required=True, type=Path)
     ap.add_argument("--config", type=Path, default=Path("experiments/configs/overlap_audit.yaml"))
     ap.add_argument("--out-dir", type=Path, default=Path("outputs/overlap_matrix"))
@@ -300,27 +339,43 @@ def main() -> None:
     gates = cfg["gates"]
     cone = FovCone(hfov_rad=np.deg2rad(cfg["fov"]["hfov_deg"]), r_max=float(dcfg["r_max_m"]))
     radius = float(gates["spatial_radius_m"])
-    names = sorted(dcfg["trajectories"])
+    if dcfg["trajectories"] == "all":
+        names = sorted(
+            str(q.parent.relative_to(a.data_root / "full_trajs"))
+            for q in (a.data_root / "full_trajs").rglob("utm50r_T_xt32.txt")
+        )
+    else:
+        names = sorted(dcfg["trajectories"])
+    meta = dcfg.get("session_meta", {})
+    safe = lambda n: n.replace("/", "-")  # noqa: E731
     a.out_dir.mkdir(parents=True, exist_ok=True)
 
-    gps = {n: load_gps_cached(a.data_root / n, a.out_dir / "cache") for n in names}
-    g0 = gps[names[0]]
-    i0 = int(np.flatnonzero(g0.status >= cfg["alignment"]["min_gps_status"])[0])
-    origin = (float(g0.lat[i0]), float(g0.lon[i0]), float(g0.alt[i0]))
-
-    trajs = {n: prepare_ntu_trajectory(n, a.data_root, gps[n], origin, cfg) for n in names}
+    if a.dataset == "ntu4dradlm":
+        gps = {n: load_gps_cached(a.data_root / n, a.out_dir / "cache") for n in names}
+        g0 = gps[names[0]]
+        i0 = int(np.flatnonzero(g0.status >= cfg["alignment"]["min_gps_status"])[0])
+        origin = (float(g0.lat[i0]), float(g0.lon[i0]), float(g0.alt[i0]))
+        trajs = {n: prepare_ntu_trajectory(n, a.data_root, gps[n], origin, cfg) for n in names}
+        shared_frame = "GPS /ublox/fix local ENU (WGS84), origin = first valid fix of " + names[0]
+    else:
+        origin = None
+        trajs = {n: prepare_snail_trajectory(n, a.data_root, cfg) for n in names}
+        shared_frame = "SNAIL full_trajs UTM 50N (dataset-provided, one frame for all sequences)"
     for n, t in trajs.items():
         i = t["info"]
-        print(
-            f"{n}: {i['n_keyframes']} keyframes over {i['path_length_m']:.0f} m; GPS {i['n_gps_valid']}/"
-            f"{i['n_gps_fixes']} valid; residual median {i['alignment_residual_m']['median']:.2f} m "
-            f"p95 {i['alignment_residual_m']['p95']:.2f}; yaw-vs-motion median {i['yaw_vs_motion_median_deg']:.1f} deg"
-        )
+        line = f"{n}: {i['n_keyframes']} keyframes over {i['path_length_m']:.0f} m; "
+        if "alignment_residual_m" in i:
+            line += (
+                f"GPS {i['n_gps_valid']}/{i['n_gps_fixes']} valid; residual median "
+                f"{i['alignment_residual_m']['median']:.2f} m p95 {i['alignment_residual_m']['p95']:.2f}; "
+            )
+        print(line + f"yaw-vs-motion median {i['yaw_vs_motion_median_deg']:.1f} deg")
         for p in i["warnings"]:
             print(f"  WARNING: {p}")
         for p in i["problems"]:
             print(f"  PROBLEM (excluded): {p}")
-    plot_alignment(a.out_dir / f"{a.dataset}_alignment.png", trajs)
+    if a.dataset == "ntu4dradlm":
+        plot_alignment(a.out_dir / f"{a.dataset}_alignment.png", trajs)
 
     usable = [n for n in names if not trajs[n]["info"]["problems"]]
     # Area coverage (fov_geometry.md decision 7, ADR 0007): at R_max and a short range.
@@ -331,7 +386,9 @@ def main() -> None:
     for key, r in ranges.items():
         c = FovCone(hfov_rad=cone.hfov_rad, r_max=r)
         org, shp = common_grid([trajs[n]["poses"] for n in usable], r, grid_m)
-        covs[key] = {n: coverage_grid(trajs[n]["poses"], c, grid_m, org, shp) for n in usable}
+        covs[key] = {
+            n: sparse_coverage_grid(trajs[n]["poses"], c, grid_m, org, shp) for n in usable
+        }
         for n in usable:
             trajs[n]["info"][f"observed_area_km2_{key}_{r:g}m"] = covs[key][n].area_m2 / 1e6
 
@@ -353,14 +410,15 @@ def main() -> None:
         dxy, dyx = direction_record(rxy, radius, gates), direction_record(ryx, radius, gates)
         passing = [d for d in (dxy, dyx) if d["passes"]]
         cov = {
-            f"{u}->{v}": {k: shared_coverage(covs[k][u], covs[k][v]) for k in ranges}
+            f"{u}->{v}": {k: shared_sparse_coverage(covs[k][u], covs[k][v]) for k in ranges}
             for u, v in ((x, y), (y, x))
         }
         tier_b_dirs = [k for k, cd in cov.items() if tier_b_ok(cd)]
         tier = "A" if passing else ("B" if tier_b_dirs else None)
         rec = {
-            "pair": f"{x}__{y}",
+            "pair": f"{safe(x)}__{safe(y)}",
             "sessions": [x, y],
+            "session_meta": {n: meta.get(n) for n in (x, y)},
             f"{x}->{y}": dxy,
             f"{y}->{x}": dyx,
             "admitted": bool(passing),
@@ -375,8 +433,9 @@ def main() -> None:
             "tier_b_score": max((cov[k]["r_max"]["shared_area"] for k in tier_b_dirs), default=0.0),
         }
         pairs.append(rec)
-        png = a.out_dir / f"{a.dataset}_{x}_{y}.png"
-        plot_pair(png, x, y, trajs[x], trajs[y], rxy, ryx, radius)
+        if tier is not None or a.dataset == "ntu4dradlm":
+            png = a.out_dir / f"{a.dataset}_{safe(x)}_{safe(y)}.png"
+            plot_pair(png, x, y, trajs[x], trajs[y], rxy, ryx, radius)
         print(
             f"{x}<->{y}: {x}->{y} spatial {dxy['spatial_overlap']:.3f} fov {dxy['median_shared_fov']} | "
             f"{y}->{x} spatial {dyx['spatial_overlap']:.3f} fov {dyx['median_shared_fov']} | "
@@ -400,7 +459,7 @@ def main() -> None:
         "dataset": a.dataset,
         "audit_script_git_sha": sha,
         "config": cfg,
-        "shared_frame": "GPS /ublox/fix local ENU (WGS84), origin = first valid fix of " + names[0],
+        "shared_frame": shared_frame,
         "enu_origin_lat_lon_alt": origin,
         "excluded_trajectories": {
             n: trajs[n]["info"]["problems"] for n in names if trajs[n]["info"]["problems"]
@@ -427,6 +486,7 @@ def main() -> None:
                     "name": f"{a.dataset}_{p['pair']}",
                     "dataset": a.dataset,
                     "sessions": p["sessions"],
+                    "session_meta": p["session_meta"],
                     "tier": p["tier"],
                     "tier_meaning": {
                         "A": "guideline gate: co-located viewpoints (nearest-keyframe shared FOV)",
@@ -470,6 +530,15 @@ def main() -> None:
                 for p in admitted
             ],
         }
+        # One file for all datasets: replace only this dataset's entries.
+        if a.write_candidates.exists():
+            old = yaml.safe_load(a.write_candidates.read_text()) or {}
+            if old.get("gates") not in (None, gates):
+                raise AuditError(
+                    "existing candidates file used different gates; re-run all datasets"
+                )
+            keep = [c for c in old.get("candidates", []) if c.get("dataset") != a.dataset]
+            doc["candidates"] = keep + doc["candidates"]
         a.write_candidates.parent.mkdir(parents=True, exist_ok=True)
         a.write_candidates.write_text(yaml.safe_dump(doc, sort_keys=False))
         print(f"wrote {a.write_candidates} ({len(admitted)} admitted)")

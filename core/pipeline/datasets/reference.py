@@ -14,6 +14,11 @@ import numpy as np
 from core.pipeline.datasets._common import require
 
 NTU_GPS_TOPIC = "/ublox/fix"
+# SNAIL Radar: poses are of the Hesai XT32 frame, which is left-backward-up relative to
+# the platform (snail-radar.github.io/docs/calibration.html); radars are forward-left-up.
+# Platform heading = yaw(XT32) + SNAIL_XT32_TO_FORWARD_YAW. Checked on all 24 SUV
+# sequences: yaw-vs-motion offset +90.4..+91.3 deg (docs/design/fov_geometry.md).
+SNAIL_XT32_TO_FORWARD_YAW = -np.pi / 2
 
 
 @dataclass
@@ -34,7 +39,15 @@ class GpsTrack:
 
 def read_gt_odom(path: Path | str) -> ReferenceTrajectory:
     """NTU4DRadLM gt_odom.txt: '# timestamp tx ty tz qx qy qz qw'."""
-    path = require(Path(path), "ntu4dradlm", "gt_odom.txt")
+    return _read_tum(require(Path(path), "ntu4dradlm", "gt_odom.txt"))
+
+
+def read_snail_full_traj(path: Path | str) -> ReferenceTrajectory:
+    """SNAIL Radar full_trajs/<seq>/utm50r_T_xt32.txt: 't x y z qx qy qz qw' (UTM 50N)."""
+    return _read_tum(require(Path(path), "snail_radar", "full_trajs/<seq>/utm50r_T_xt32.txt"))
+
+
+def _read_tum(path: Path) -> ReferenceTrajectory:
     a = np.loadtxt(path, comments="#", ndmin=2)
     if a.shape[1] != 8:
         raise ValueError(f"{path}: expected 8 columns, got {a.shape[1]}")

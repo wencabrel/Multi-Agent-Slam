@@ -26,6 +26,58 @@ datasets:
     # Only trajectories with /ublox/fix can be placed in the shared frame.
     trajectories: [loop1, loop2, loop3]
 
+  snail_radar:
+    r_max_m: 120.0              # PROVISIONAL: NTU p95 for the same Oculii Eagle model (fov_geometry.md
+                                # "SNAIL Radar audit decisions" 4); re-measure from SNAIL bags (ADR 0006 §3)
+    trajectories: all           # every sequence under full_trajs/ (shared UTM 50N frame)
+    # route / platform per sequence, parsed from the official table at https://snail-radar.github.io/
+    # (place shorthands from that page; "anticlockwise" note: iaf 20240113/data2)
+    session_meta:
+      "20230920/data1": {route: bc, platform: handheld}
+      "20230920/data2": {route: sl, platform: handheld}
+      "20230921/data2": {route: bc, platform: handheld}
+      "20230921/data3": {route: sl, platform: handheld}
+      "20230921/data4": {route: ss, platform: handheld}
+      "20230921/data5": {route: sl, platform: handheld}
+      "20231007/data2": {route: sl, platform: ebike}
+      "20231007/data4": {route: bc, platform: ebike}
+      "20231019/data1": {route: sl, platform: ebike}
+      "20231019/data2": {route: ss, platform: ebike}
+      "20231105/data2": {route: sl, platform: ebike}
+      "20231105/data3": {route: sl, platform: ebike}
+      "20231105/data4": {route: ss, platform: ebike}
+      "20231105/data5": {route: ss, platform: ebike}
+      "20231105/data6": {route: bc, platform: ebike}
+      "20231105_aft/data2": {route: bc, platform: ebike}
+      "20231105_aft/data4": {route: sl, platform: ebike}
+      "20231105_aft/data5": {route: ss, platform: ebike}
+      "20231109/data3": {route: sl, platform: ebike}
+      "20231109/data4": {route: ss, platform: ebike}
+      "20231201/data2": {route: iaf, platform: suv}
+      "20231201/data3": {route: iaf, platform: suv}
+      "20231208/data1": {route: st, platform: suv}
+      "20231208/data4": {route: if, platform: suv}
+      "20231208/data5": {route: iaf, platform: suv}
+      "20231213/data1": {route: st, platform: suv}
+      "20231213/data2": {route: iaf, platform: suv}
+      "20231213/data3": {route: iaf, platform: suv}
+      "20231213/data4": {route: if, platform: suv}
+      "20231213/data5": {route: if, platform: suv}
+      "20240113/data1": {route: st, platform: suv}
+      "20240113/data2": {route: iaf, platform: suv}
+      "20240113/data3": {route: iaf, platform: suv}
+      "20240113/data5": {route: iaef, platform: suv}
+      "20240115/data2": {route: iaef, platform: suv}
+      "20240115/data3": {route: if, platform: suv}
+      "20240116/data2": {route: 81r, platform: suv}
+      "20240116/data4": {route: iaef, platform: suv}
+      "20240116/data5": {route: if, platform: suv}
+      "20240116_eve/data3": {route: 81r, platform: suv}
+      "20240116_eve/data4": {route: iaf, platform: suv}
+      "20240116_eve/data5": {route: if, platform: suv}
+      "20240123/data2": {route: 81r, platform: suv}
+      "20240123/data3": {route: if, platform: suv}
+
 coverage:                       # fov_geometry.md decision 7, ADR 0007 (supplementary; tier B)
   min_shared_area: 0.2          # same bar as the guideline's spatial gate
   robustness_r_max_m: 50.0      # result must also hold without far, sparse returns

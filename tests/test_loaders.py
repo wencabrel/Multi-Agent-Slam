@@ -318,3 +318,16 @@ def test_ntu_pairs_skip_sensor_dropout(tmp_path):
     assert len(list(loader.pairs(max_dt_s=None))) == 3 and loader.skipped_pairs == 0
     with pytest.raises(ValueError):
         loader.pairs(max_dt_s=0.0)  # validated eagerly, before iteration
+
+
+def test_read_snail_full_traj(tmp_path):
+    from core.pipeline.datasets.reference import read_snail_full_traj
+
+    p = tmp_path / "utm50r_T_xt32.txt"
+    p.write_text(
+        "1701409072.80 245804.6 3380487.0 22.3 0 0 0.7071068 0.7071068\n1701409072.90 245804.7 3380487.0 22.3 0 0 0.7071068 0.7071068\n"
+    )
+    r = read_snail_full_traj(p)
+    assert r.xyz.shape == (2, 3) and r.t[0] == pytest.approx(1701409072.80)
+    with pytest.raises(FileNotFoundError, match="download snail_radar first"):
+        read_snail_full_traj(tmp_path / "missing.txt")

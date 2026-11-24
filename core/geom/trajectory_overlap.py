@@ -238,6 +238,28 @@ def coverage_grid(
     return Coverage(origin=origin, resolution=resolution, seen=seen, view_sum=vsum)
 
 
+def _view_split(n_a: int, n_both: int, resolution: float, va: np.ndarray, vb: np.ndarray) -> dict:
+    """Shared-area fraction and same/opposite/oblique split from summed view vectors
+    of the shared cells (va, vb: [n_both, 2])."""
+    out = {
+        "shared_area": n_both / n_a if n_a else 0.0,
+        "shared_area_m2": n_both * resolution**2,
+        "same_side": None,
+        "opposite_side": None,
+        "oblique": None,
+    }
+    if n_both:
+        ua, ub = va.astype(np.float64), vb.astype(np.float64)
+        na, nb = np.linalg.norm(ua, axis=1), np.linalg.norm(ub, axis=1)
+        ok = (na > 0) & (nb > 0)  # a cell seen symmetrically has no mean direction
+        cosang = (ua[ok] * ub[ok]).sum(1) / (na[ok] * nb[ok])
+        if len(cosang):
+            out["same_side"] = float(np.mean(cosang > 0.5))
+            out["opposite_side"] = float(np.mean(cosang < -0.5))
+            out["oblique"] = float(np.mean(np.abs(cosang) <= 0.5))
+    return out
+
+
 def shared_coverage(a: Coverage, b: Coverage) -> dict:
     """shared_area = |A ∩ B| / |A|, and how the shared cells were viewed (A vs B mean
     viewing direction cosine c): same side c > 0.5, opposite c < -0.5, else oblique."""
@@ -248,21 +270,75 @@ def shared_coverage(a: Coverage, b: Coverage) -> dict:
     ):
         raise ValueError("coverages must share one grid")
     both = a.seen & b.seen
-    n_a, n_both = int(a.seen.sum()), int(both.sum())
-    out = {
-        "shared_area": n_both / n_a if n_a else 0.0,
-        "shared_area_m2": n_both * a.resolution**2,
-        "same_side": None,
-        "opposite_side": None,
-        "oblique": None,
-    }
-    if n_both:
-        ua, ub = a.view_sum[both].astype(np.float64), b.view_sum[both].astype(np.float64)
-        na, nb = np.linalg.norm(ua, axis=1), np.linalg.norm(ub, axis=1)
-        ok = (na > 0) & (nb > 0)  # a cell seen symmetrically has no mean direction
-        cosang = (ua[ok] * ub[ok]).sum(1) / (na[ok] * nb[ok])
-        if len(cosang):
-            out["same_side"] = float(np.mean(cosang > 0.5))
-            out["opposite_side"] = float(np.mean(cosang < -0.5))
-            out["oblique"] = float(np.mean(np.abs(cosang) <= 0.5))
-    return out
+    return _view_split(
+        int(a.seen.sum()), int(both.sum()), a.resolution, a.view_sum[both], b.view_sum[both]
+    )
+
+
+@dataclass
+class SparseCoverage:
+    """Same content as Coverage, stored as sorted flat cell indices (memory ~ observed area)."""
+
+    origin: np.ndarray
+    resolution: float
+    shape: tuple
+    cells: np.ndarray = field(repr=False)  # [C] sorted unique flat indices (row-major)
+    view_sum: np.ndarray = field(repr=False)  # [C, 2]
+
+    @property
+    def area_m2(self) -> float:
+        return float(len(self.cells)) * self.resolution**2
+
+
+def _reduce(cells: np.ndarray, vx: np.ndarray, vy: np.ndarray):
+    u, inv = np.unique(cells, return_inverse=True)
+    return u, np.c_[np.bincount(inv, vx, len(u)), np.bincount(inv, vy, len(u))]
+
+
+def sparse_coverage_grid(
+    poses: np.ndarray,
+    cone: FovCone,
+    resolution: float,
+    origin: np.ndarray,
+    shape: tuple,
+    chunk: int = 128,
+) -> SparseCoverage:
+    """Sparse equivalent of coverage_grid (same exact cell-centre rasterization)."""
+    poses = np.asarray(poses, np.float64)
+    origin = np.asarray(origin, np.float64)
+    shape = tuple(int(n) for n in shape)
+    n = int(np.ceil(cone.r_max / resolution)) + 1
+    off = np.stack(np.meshgrid(np.arange(-n, n + 1), np.arange(-n, n + 1), indexing="ij"), -1)
+    off = off.reshape(-1, 2)
+    cells = np.zeros(0, np.int64)
+    views = np.zeros((0, 2))
+    buf_c, buf_v = [], []
+    for k, pose in enumerate(poses):
+        base = np.floor((pose[:2] - origin) / resolution).astype(np.int64)
+        ij = base + off
+        if ij.min() < 0 or np.any(ij >= np.asarray(shape)):
+            raise ValueError("cone falls outside the grid; build it with common_grid()")
+        centres = (ij + 0.5) * resolution + origin
+        inside = in_cone(centres, pose, cone)
+        ij, centres = ij[inside], centres[inside]
+        d = centres - pose[:2]
+        nrm = np.linalg.norm(d, axis=1, keepdims=True)
+        d = np.divide(d, nrm, out=np.zeros_like(d), where=nrm > 0)
+        buf_c.append(ij[:, 0] * shape[1] + ij[:, 1])
+        buf_v.append(d)
+        if len(buf_c) == chunk or k == len(poses) - 1:
+            c = np.concatenate([cells] + buf_c)
+            v = np.concatenate([views] + buf_v)
+            cells, views = _reduce(c, v[:, 0], v[:, 1])
+            buf_c, buf_v = [], []
+    return SparseCoverage(
+        origin=origin, resolution=resolution, shape=shape, cells=cells, view_sum=views
+    )
+
+
+def shared_sparse_coverage(a: SparseCoverage, b: SparseCoverage) -> dict:
+    """Sparse equivalent of shared_coverage."""
+    if a.shape != b.shape or not np.allclose(a.origin, b.origin) or a.resolution != b.resolution:
+        raise ValueError("coverages must share one grid")
+    _, ia, ib = np.intersect1d(a.cells, b.cells, assume_unique=True, return_indices=True)
+    return _view_split(len(a.cells), len(ia), a.resolution, a.view_sum[ia], b.view_sum[ib])

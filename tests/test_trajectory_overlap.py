@@ -171,3 +171,19 @@ def test_coverage_requires_common_grid():
     (cb,) = _cov(_line(10, offset=(500.0, 0.0)))
     with pytest.raises(ValueError):
         shared_coverage(ca, cb)
+
+
+def test_sparse_coverage_equals_dense():
+    from core.geom.trajectory_overlap import shared_sparse_coverage, sparse_coverage_grid
+
+    rng = np.random.default_rng(3)
+    pa = np.c_[rng.uniform(0, 80, (40, 2)), rng.uniform(-np.pi, np.pi, 40)]
+    pb = np.c_[rng.uniform(20, 100, (30, 2)), rng.uniform(-np.pi, np.pi, 30)]
+    origin, shape = common_grid([pa, pb], SMALL.r_max, 1.0)
+    da, db = (coverage_grid(p, SMALL, 1.0, origin, shape) for p in (pa, pb))
+    sa, sb = (sparse_coverage_grid(p, SMALL, 1.0, origin, shape, chunk=7) for p in (pa, pb))
+    assert sa.area_m2 == da.area_m2 and sb.area_m2 == db.area_m2
+    np.testing.assert_allclose(sa.view_sum, da.view_sum[da.seen], atol=1e-4)
+    dense, sparse = shared_coverage(da, db), shared_sparse_coverage(sa, sb)
+    for k in dense:
+        assert sparse[k] == pytest.approx(dense[k], abs=1e-9), k
