@@ -240,7 +240,9 @@ def direction_record(r, radius: float, gates: dict) -> dict:
     }
 
 
-def plot_pair(path: Path, a: str, b: str, ta: dict, tb: dict, rab, rba, radius: float) -> None:
+def plot_pair(
+    path: Path, a: str, b: str, ta: dict, tb: dict, rab, rba, radius: float, frame_label: str
+) -> None:
     import matplotlib
 
     matplotlib.use("Agg")
@@ -285,7 +287,7 @@ def plot_pair(path: Path, a: str, b: str, ta: dict, tb: dict, rab, rba, radius: 
     ax[2].set_xlabel("|heading delta| at overlapping keyframes (deg)")
     ax[2].set_ylabel("keyframes")
     ax[2].legend()
-    fig.suptitle(f"{a} <-> {b} (GPS ENU, audit only)")
+    fig.suptitle(f"{a} <-> {b} ({frame_label}, audit only)")
     fig.tight_layout()
     fig.savefig(path, dpi=110)
     plt.close(fig)
@@ -435,7 +437,7 @@ def main() -> None:
         pairs.append(rec)
         if tier is not None or a.dataset == "ntu4dradlm":
             png = a.out_dir / f"{a.dataset}_{safe(x)}_{safe(y)}.png"
-            plot_pair(png, x, y, trajs[x], trajs[y], rxy, ryx, radius)
+            plot_pair(png, x, y, trajs[x], trajs[y], rxy, ryx, radius, shared_frame)
         print(
             f"{x}<->{y}: {x}->{y} spatial {dxy['spatial_overlap']:.3f} fov {dxy['median_shared_fov']} | "
             f"{y}->{x} spatial {dyx['spatial_overlap']:.3f} fov {dyx['median_shared_fov']} | "
