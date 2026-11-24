@@ -1,0 +1,27 @@
+# Phase 1.5 trajectory overlap audit (scripts/trajectory_overlap_matrix.py).
+# Every value is justified in docs/design/fov_geometry.md ("Implementation decisions")
+# or docs/decisions/0006_phase1_dataset_decisions.md. Evaluation only.
+
+gates:
+  min_spatial_overlap: 0.2      # GUIDELINE Phase 1.5
+  min_median_shared_fov: 0.2    # GUIDELINE Phase 1.5
+  spatial_radius_m: 10.0        # X, ADR 0006 §6
+
+fov:
+  hfov_deg: 120.0               # GUIDELINE Phase 1.5
+  grid_m: 1.0                   # fov_geometry.md decision 4
+
+keyframe_spacing_m: 2.0         # fov_geometry.md decision 1
+
+alignment:                      # fov_geometry.md decisions 2-3, ADR 0006 §4
+  min_gps_status: 0             # drop NavSatStatus -1 (no fix)
+  max_interp_gap_s: 0.5
+  max_median_residual_m: 5.0
+  yaw_check_min_step_m: 1.0
+  max_yaw_motion_deg: 20.0
+
+datasets:
+  ntu4dradlm:
+    r_max_m: 120.0              # ADR 0006 §3 (p95 of observed Range)
+    # Only trajectories with /ublox/fix can be placed in the shared frame.
+    trajectories: [loop1, loop2, loop3]

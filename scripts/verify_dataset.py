@@ -92,7 +92,9 @@ def verify_ntu(root: Path, out_dir: Path) -> None:
                             fail(f"{b}: channels {names} != {NTU_CHANNELS}")
                         first_xy = np.array([[p.x, p.y] for p in m.points])
                         break
-        print(f"{traj}: {len(bags)} bags, {n_radar} {NTU_RADAR_TOPIC} frames ({n_raw} {NTU_RAW_TOPIC}), {n_gt} gt poses")
+        print(
+            f"{traj}: {len(bags)} bags, {n_radar} {NTU_RADAR_TOPIC} frames ({n_raw} {NTU_RAW_TOPIC}), {n_gt} gt poses"
+        )
     bev_png(first_xy, f"NTU4DRadLM {NTU_RADAR_TOPIC} frame 0", out_dir / "ntu4dradlm.png")
 
 
@@ -119,10 +121,52 @@ def main() -> None:
     ap.add_argument("--dataset", required=True, choices=["ntu4dradlm", "tj4dradset"])
     ap.add_argument("--data-root", required=True, type=Path)
     ap.add_argument("--out-dir", type=Path, default=Path("outputs/dataset_verify"))
+    ap.add_argument(
+        "--loaders",
+        action="store_true",
+        help="also iterate every frame through core/pipeline/datasets (slow: reads all bags)",
+    )
     a = ap.parse_args()
     need(a.data_root)
     {"ntu4dradlm": verify_ntu, "tj4dradset": verify_tj}[a.dataset](a.data_root, a.out_dir)
+    if a.loaders:
+        verify_loaders(a.dataset, a.data_root)
     print("OK")
+
+
+def _frame_stats(name: str, frames, expected: int) -> None:
+    """Consume a frame iterator (RadarFrame validates shape/dtype/finiteness itself)."""
+    n, npts, ts = 0, [], []
+    for f in frames:
+        n += 1
+        npts.append(f.num_points)
+        ts.append(f.timestamp)
+    if n != expected:
+        fail(f"{name}: loader yielded {n} frames, len() said {expected}")
+    msg = f"{name}: {n} frames OK, points/frame min {min(npts)} median {int(np.median(npts))} max {max(npts)}"
+    if ts[0] is not None:
+        dt = np.diff(ts)
+        msg += f", span {ts[-1] - ts[0]:.1f} s, median dt {np.median(dt):.4f} s, max dt {dt.max():.3f} s"
+    print(msg)
+
+
+def verify_loaders(dataset: str, root: Path) -> None:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    if dataset == "ntu4dradlm":
+        from core.pipeline.datasets.ntu4dradlm import TRAJECTORIES, NTU4DRadLMLoader
+
+        for traj in TRAJECTORIES:
+            loader = NTU4DRadLMLoader(root, traj)
+            _frame_stats(f"loader {traj}", iter(loader), len(loader))
+    else:
+        from core.pipeline.datasets.tj4dradset import TJ4DRadSetLoader
+
+        for split in ("all", "train", "val"):
+            loader = TJ4DRadSetLoader(root, split)
+            print(f"loader tj4dradset split {split}: {len(loader)} ids")
+        loader = TJ4DRadSetLoader(root)
+        _frame_stats("loader tj4dradset all", iter(loader), len(loader))
+        print(f"loader tj4dradset pairs(stride=1): {sum(1 for _ in loader.pairs())}")
 
 
 if __name__ == "__main__":

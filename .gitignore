@@ -23,7 +23,7 @@ dist/
 
 # Data — never commit
 data/
-datasets/
+/datasets/
 *.bag
 *.pcd
 *.ply
