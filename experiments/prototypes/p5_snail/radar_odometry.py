@@ -71,12 +71,18 @@ def gravity_align(g: np.ndarray) -> np.ndarray:
     return np.eye(3) + K + K @ K * ((1 - c) / s**2)
 
 
-def integrate(scan_t, scan_v, imu_t, gyro_r, acc_r):
+def integrate(scan_t, scan_v, imu_t, gyro_r, acc_r, estimate_bias=True):
     """scan_v: radar-frame velocity per scan (nan rows = failed). gyro/acc already in radar frame."""
     moving = np.flatnonzero(np.linalg.norm(np.nan_to_num(scan_v), axis=1) > STATIONARY_V)
     t_move = scan_t[moving[0]] if len(moving) else scan_t[-1]
     still = imu_t < t_move
-    if still.sum() < 50:  # no usable stationary start
+    if not estimate_bias:  # sensor already publishes filter-compensated rates (NTU VectorNav)
+        g0 = acc_r[still].mean(0) if still.sum() >= 50 else acc_r[: min(200, len(acc_r))].mean(0)
+        bias = np.zeros(3)
+        info = dict(
+            stationary_imu_samples=int(still.sum()), bias_from_stationary=False, bias_disabled=True
+        )
+    elif still.sum() < 50:  # no usable stationary start
         bias, g0 = np.zeros(3), acc_r[: min(200, len(acc_r))].mean(0)
         info = dict(stationary_imu_samples=int(still.sum()), bias_from_stationary=False)
     else:
@@ -148,14 +154,14 @@ def _read(bag_paths, radar_topic, imu_topic, fields_fn, fov):
     return scans, imu
 
 
-def run(scans, imu, R_radar_imu):
+def run(scans, imu, R_radar_imu, estimate_bias=True):
     """scans: [(t, v_radar or nan, static points)] already processed at read time."""
     t = np.array([s[0] for s in scans])
     v = np.array([s[1] for s in scans])
     pts = [s[2] for s in scans]
     gyro = imu[:, 1:4] @ R_radar_imu.T
     acc = imu[:, 4:7] @ R_radar_imu.T
-    p, R, info = integrate(t, v, imu[:, 0], gyro, acc)
+    p, R, info = integrate(t, v, imu[:, 0], gyro, acc, estimate_bias)
     info.update(scans=len(t), lsq_failed=int(np.isnan(v[:, 0]).sum()))
     return (
         dict(
@@ -226,7 +232,10 @@ def main() -> None:
         bags = sorted((repo / "data/ntu4dradlm" / a.traj).glob("*.bag"))
         scans, imu = _read(bags, "/radar_enhanced_pcl", "/vectornav/imu", fields, fov)
         name = f"ntu_{a.traj}_oculii"
-    res, info = run(scans, imu, R_radar_imu)
+    # NTU /vectornav/imu: filter-compensated rates. Measured 2026-11-25: the stationary-start mean
+    # (-0.12..+0.19 deg/s) is a transient, not the driving bias; raw net heading matches gt_odom
+    # (loop2 -447 vs -446 deg). SNAIL /x36d/imu_raw is raw: stationary bias estimate kept.
+    res, info = run(scans, imu, R_radar_imu, estimate_bias=(a.ds == "snail"))
     np.savez(out / f"odom_{name}.npz", **res)
     print(json.dumps({"session": name, **info}), flush=True)
 
