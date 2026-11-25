@@ -67,3 +67,103 @@ def test_true_match_keeps_full_score_and_decoy_is_rejected():
     assert np.isclose(out[q, true_c[q]], 0.6)  # every term consistent -> full mean
     assert out[q, decoy] < out[q, true_c[q]]  # the decoy loses its sequence support
     assert np.argmax(out[q]) == true_c[q]
+
+
+def _arbitrary(oq, od, rot_deg, shift, true_c, seed=0):
+    """Non-overlapping registrations return arbitrary transforms (see the F2 test)."""
+    g = np.random.default_rng(seed)
+    rot_deg, shift = rot_deg.copy(), shift.copy()
+    n = len(oq["xy"])
+    for a in range(n):
+        for b in range(n):
+            if abs(b - true_c[a]) > 1:
+                rot_deg[a, b] = g.uniform(0, 360)
+                shift[a, b] = g.uniform(-20, 20, 2)
+    return rot_deg, shift
+
+
+def test_f8_matches_f2_on_exact_scene_and_rejects_decoy():
+    oq, od, rot_deg, shift = _scene()
+    n = len(oq["xy"])
+    true_c = {q: n - 1 - q for q in range(n)}
+    score = np.full((n, n), 0.3)
+    for q, c in true_c.items():
+        score[q, c] = 0.6
+    rot_deg, shift = _arbitrary(oq, od, rot_deg, shift, true_c)
+    q, decoy = 8, 2
+    score[q, decoy] = 0.9
+    out = f2.f8_scores(score, rot_deg, shift, oq, od, tol_m=5.0, topk=n, w=3, step=3)
+    assert np.isclose(out[q, true_c[q]], 0.6)
+    assert np.argmax(out[q]) == true_c[q]
+
+
+def test_f8_absorbs_anchor_rotation_error_that_breaks_f6():
+    """A 3 deg error in the anchor's registered rotation moves a 60 m-away prediction by ~3 m with
+    lever arm; with a 1.5 m tolerance F6 rejects the true terms, F8's per-hop delta recovers them."""
+    oq, od, rot_deg, shift = _scene()
+    n = len(oq["xy"])
+    true_c = {q: n - 1 - q for q in range(n)}
+    score = np.full((n, n), 0.3)
+    for q, c in true_c.items():
+        score[q, c] = 0.6
+    rot_deg, shift = _arbitrary(oq, od, rot_deg, shift, true_c)
+    q = 9
+    for c in range(true_c[q] - 1, true_c[q] + 2):  # every overlapping candidate carries the error
+        if 0 <= c < n:
+            rot_deg[q, c] = (rot_deg[q, c] + 3.0) % 360
+    saved = f2.TOL_M
+    try:
+        f2.TOL_M = 1.5
+        f6 = f2.f2_scores(score, rot_deg, shift, oq, od, topk=n, w=3, step=3)
+    finally:
+        f2.TOL_M = saved
+    f8 = f2.f8_scores(score, rot_deg, shift, oq, od, tol_m=1.5, topk=n, w=3, step=3)
+    assert f8[q, true_c[q]] > f6[q].max()
+    assert np.isclose(f8[q, true_c[q]], 0.6)
+
+
+def test_f9_symmetric_uses_future_terms_and_rejects_decoy():
+    """At the start of the query session no past terms exist; F9 verifies with future terms."""
+    oq, od, rot_deg, shift = _scene()
+    n = len(oq["xy"])
+    true_c = {q: n - 1 - q for q in range(n)}
+    score = np.full((n, n), 0.3)
+    for q, c in true_c.items():
+        score[q, c] = 0.6
+    rot_deg, shift = _arbitrary(oq, od, rot_deg, shift, true_c)
+    q, decoy = 1, 4
+    score[q, decoy] = 0.9
+    f9 = f2.f2_scores(score, rot_deg, shift, oq, od, topk=n, w=3, step=3, symmetric=True)
+    assert np.isclose(f9[q, true_c[q]], 0.6)  # anchor + both future terms verified
+    assert np.argmax(f9[q]) == true_c[q]
+    # with an inconsistent future term the true match's mean drops: future terms are really used
+    rot_deg[q + 3, true_c[q + 3]] = (rot_deg[q + 3, true_c[q + 3]] + 90) % 360
+    for c in (true_c[q + 3] - 1, true_c[q + 3] + 1):
+        rot_deg[q + 3, c] = (rot_deg[q + 3, c] + 90) % 360
+    f9b = f2.f2_scores(score, rot_deg, shift, oq, od, topk=n, w=3, step=3, symmetric=True)
+    assert f9b[q, true_c[q]] < f9[q, true_c[q]]
+
+
+def test_f11_common_delta_absorbs_anchor_rotation_error_and_rejects_decoy():
+    oq, od, rot_deg, shift = _scene()
+    n = len(oq["xy"])
+    true_c = {q: n - 1 - q for q in range(n)}
+    score = np.full((n, n), 0.3)
+    for q, c in true_c.items():
+        score[q, c] = 0.6
+    rot_deg, shift = _arbitrary(oq, od, rot_deg, shift, true_c)
+    q, decoy = 6, 1
+    score[q, decoy] = 0.9
+    for c in range(true_c[q] - 1, true_c[q] + 2):
+        rot_deg[q, c] = (rot_deg[q, c] + 3.0) % 360
+    saved = f2.TOL_M
+    try:
+        f2.TOL_M = 1.5
+        f9 = f2.f2_scores(score, rot_deg, shift, oq, od, topk=n, w=2, step=3, symmetric=True)
+        f11 = f2.f2_scores(
+            score, rot_deg, shift, oq, od, topk=n, w=2, step=3, symmetric=True, delta=True
+        )
+    finally:
+        f2.TOL_M = saved
+    assert f11[q, true_c[q]] > f9[q, true_c[q]]
+    assert np.argmax(f11[q]) == true_c[q]
