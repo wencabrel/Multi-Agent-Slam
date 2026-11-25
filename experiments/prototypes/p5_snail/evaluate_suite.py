@@ -59,6 +59,8 @@ def evaluate_pair(vdir: Path, qn: str, dn: str, n_overlap: int = 120, seed: int 
                 row[f"{method}|{c}"] = float(hit[m].mean()) if m.any() else None
         out[f"r{int(r)}"] = row
     # descriptor-independent overlap at the nearest database keyframe (10 m positives)
+    if not (vdir / qn / "submaps.npz").exists():  # e.g. TransLoc4D variant: scans, no submaps
+        return out
     sq, sd = np.load(vdir / qn / "submaps.npz"), np.load(vdir / dn / "submaps.npz")
     rng = np.random.default_rng(seed)
     has = dd.min(1) <= 10.0
