@@ -26,10 +26,16 @@ def main() -> None:
     ap.add_argument("--repo", type=Path, required=True)
     ap.add_argument("--variant", required=True)
     ap.add_argument("--sessions", nargs="+", required=True)
+    ap.add_argument(
+        "--source",
+        choices=("gt", "odom"),
+        required=True,
+        help="gt: oracle runs; odom: the cache's own (real) odometry",
+    )
     a = ap.parse_args()
     v = a.repo.resolve() / "outputs/p5_snail/variants" / a.variant
     for s in a.sessions:
-        g = np.load(v / s / "keyframes_gt.npz")
+        g = np.load(v / s / ("keyframes_gt.npz" if a.source == "gt" else "keyframes_odom.npz"))
         xy, yaw = relative_to_first(g["xy"], g["yaw"])
         np.savez(v / s / "odometry.npz", xy=xy, yaw=yaw)
         print(s, len(xy))

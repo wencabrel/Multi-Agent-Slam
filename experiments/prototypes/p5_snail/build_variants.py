@@ -66,6 +66,7 @@ def build(
     vox: float,
     cap: int | None,
     lookback: float,
+    min_z: float = -np.inf,
 ):
     z = np.load(cache, allow_pickle=False)
     pts, off, R, p = z["pts"], z["offsets"], z["R"], z["p"]
@@ -82,6 +83,7 @@ def build(
         chunks, raw, norm, order = [], [], [], []
         for j in sel:
             q = pts[off[j] : off[j + 1]]
+            q = q[q[:, 2] >= min_z]  # F7 floor gate (sensor frame); -inf = off
             chunks.append(((q[:, :3].astype(np.float64) @ R[j].T + p[j]) - p[k]) @ R[k])
             raw.append(q[:, 3])
             norm.append(q[:, 4])
@@ -97,9 +99,11 @@ def build(
         k: (np.concatenate(v) if k != "offsets" else np.array(v, np.int64)) for k, v in out.items()
     }
     gt = dict(xy=z["gt_xy"][kf], yaw=z["gt_heading"][kf], path=path[kf])
+    odom = dict(xy=p[kf, :2], yaw=np.arctan2(R[kf, 1, 0], R[kf, 0, 0]))
     return (
         sub,
         gt,
+        odom,
         dict(
             keyframes=len(kf),
             path_m=float(path[-1]),
@@ -120,16 +124,20 @@ def main() -> None:
     ap.add_argument("--voxel", type=float, required=True)
     ap.add_argument("--cap", type=int, default=None)
     ap.add_argument("--lookback", type=float, default=150.0)
+    ap.add_argument("--min-z", type=float, default=-np.inf, help="F7: drop sensor-frame z below")
     a = ap.parse_args()
     repo = a.repo.resolve()
     cache = a.cache if a.cache.is_absolute() else repo / a.cache
-    sub, gt, rep = build(
-        cache, a.mode, a.spacing, a.half_window, a.crop, a.voxel, a.cap, a.lookback
+    sub, gt, odom, rep = build(
+        cache, a.mode, a.spacing, a.half_window, a.crop, a.voxel, a.cap, a.lookback, a.min_z
     )
     d = repo / "outputs/p5_snail/variants" / a.name / cache.stem
     d.mkdir(parents=True, exist_ok=True)
     np.savez(d / "submaps.npz", **sub)
     np.savez(d / "keyframes_gt.npz", **gt)
+    np.savez(
+        d / "keyframes_odom.npz", **odom
+    )  # poses from the cache itself (real odometry for _ro caches)
     rep.update(vars(a) | dict(repo=str(repo), cache=str(cache)))
     (d / "build_report.json").write_text(json.dumps(rep, indent=1, default=str))
     print(
