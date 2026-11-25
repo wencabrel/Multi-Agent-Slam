@@ -1,0 +1,33 @@
+# Phase 5 prototype on SNAIL (docs/design/p5_snail_prototype.md, ADR 0010).
+# Choices fixed before any retrieval is run. Extrinsics/sensor spec come from aspect_test.yaml.
+data_root: data/snail_radar
+out_dir: outputs/p5_snail
+extrinsics_config: experiments/configs/aspect_test.yaml
+sensor: oculii
+
+sessions:
+  R: 20240113/data2  # iaf anticlockwise
+  S: 20240113/data3  # iaf clockwise, same day
+  D: 20231201/data2  # iaf clockwise, different day
+
+submap:
+  height_range_m: [-3.0, 3.0]   # Super4DR §V-B1
+  v_min_mps: 1.0
+  k_sigma: 3.0
+  keyframe_spacing_m: 10.0
+  half_window_path_m: 25.0
+  crop_radius_m: 50.0
+  voxel_m: 0.5
+  power_range_bin_m: 5.0
+  max_interp_gap_s: 0.5
+
+descriptor:
+  rings: 20
+  sectors: 60
+  max_range_m: 50.0
+  z_offset_m: 3.0
+
+evaluation:
+  pairs: [[S, D], [R, S], [R, D]]   # [query, database]
+  positive_radius_m: 10.0
+  recall_k: [1, 5]
