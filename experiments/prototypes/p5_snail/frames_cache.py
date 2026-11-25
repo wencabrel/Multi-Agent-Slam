@@ -33,14 +33,19 @@ def _load(path: Path, name: str):
     return mod
 
 
-def static_and_normalise(frames: list[dict], k_sigma: float, range_bin: float):
+def static_and_normalise(frames: list[dict], k_sigma: float | None, range_bin: float):
     """Keep points with Doppler residual within k*sigma of the session median; add a 5th column:
-    strength minus the session's median strength in its range bin. Returns (frames, stats)."""
-    res = np.concatenate([f["res"] for f in frames]).astype(np.float64)
-    med = float(np.median(res))
-    sigma = float(1.4826 * np.median(np.abs(res - med)))
-    for f in frames:
-        f["pts"] = f["pts"][np.abs(f["res"] - med) <= k_sigma * sigma]
+    strength minus the session's median strength in its range bin. Returns (frames, stats).
+    k_sigma=None skips the static filter (points already selected, e.g. by radar_odometry's
+    Doppler inliers). Not inf: sigma can be 0 there and inf*0 = nan rejects everything."""
+    if k_sigma is None:
+        med, sigma = float("nan"), float("nan")
+    else:
+        res = np.concatenate([f["res"] for f in frames]).astype(np.float64)
+        med = float(np.median(res))
+        sigma = float(1.4826 * np.median(np.abs(res - med)))
+        for f in frames:
+            f["pts"] = f["pts"][np.abs(f["res"] - med) <= k_sigma * sigma]
     frames = [f for f in frames if len(f["pts"])]
     allp = np.concatenate([f["pts"] for f in frames])
     bins = (allp[:, 4] / range_bin).astype(int)

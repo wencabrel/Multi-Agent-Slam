@@ -101,7 +101,7 @@ def main() -> None:
         for k in keep
     ]
     frames, stats = fc.static_and_normalise(
-        frames, k_sigma=np.inf, range_bin=cfg["submap"]["power_range_bin_m"]
+        frames, k_sigma=None, range_bin=cfg["submap"]["power_range_bin_m"]
     )
     meta = dict(
         dataset=a.name.split("_")[0], role=a.name, odometry="radar_imu (no GT)", frames=len(frames)
