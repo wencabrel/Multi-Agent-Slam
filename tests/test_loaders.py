@@ -331,3 +331,107 @@ def test_read_snail_full_traj(tmp_path):
     assert r.xyz.shape == (2, 3) and r.t[0] == pytest.approx(1701409072.80)
     with pytest.raises(FileNotFoundError, match="download snail_radar first"):
         read_snail_full_traj(tmp_path / "missing.txt")
+
+
+# ----------------------------------------------------------------- Super4DR (bag -> npz -> loader)
+
+import importlib.util  # noqa: E402
+
+from core.pipeline.datasets import super4dr as s4  # noqa: E402
+
+_spec = importlib.util.spec_from_file_location(
+    "bag_to_npz", Path(__file__).resolve().parents[1] / "scripts" / "bag_to_npz.py"
+)
+b2n = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(b2n)
+PC2 = "sensor_msgs/msg/PointCloud2"
+
+
+def _pc2(stamp, n, seed, fields=s4.FIELDS, frame_id="car"):
+    rng = np.random.default_rng(seed)
+    a = np.zeros(n, b2n.DTYPE)
+    for k in ("x", "y", "z", "velocity", "snr", "power"):
+        a[k] = rng.uniform(-30, 30, n)
+    a["valid_flg"] = 1
+    a["motion_state"] = rng.integers(0, 2, n)
+    sec = int(stamp)
+    msg = T[PC2](
+        header=T["std_msgs/msg/Header"](
+            seq=0,
+            stamp=T["builtin_interfaces/msg/Time"](
+                sec=sec, nanosec=int(round((stamp - sec) * 1e9))
+            ),
+            frame_id=frame_id,
+        ),
+        height=1,
+        width=n,
+        fields=[
+            T["sensor_msgs/msg/PointField"](name=nm, offset=off, datatype=dt, count=1)
+            for nm, dt, off in fields
+        ],
+        is_bigendian=False,
+        point_step=s4.POINT_STEP,
+        row_step=s4.POINT_STEP * n,
+        data=np.frombuffer(a.tobytes(), np.uint8),
+        is_dense=True,
+    )
+    return msg, a
+
+
+def _s4_bag(path, msgs):
+    with Writer(path) as w:
+        c = w.add_connection(s4.TOPIC, PC2, typestore=TS)
+        for i, m in enumerate(msgs):  # bag time increases in list order, header stamps as given
+            w.write(c, 10**12 + i * 10**8, bytes(TS.serialize_ros1(m, PC2)))
+    return path
+
+
+def test_super4dr_convert_and_load(tmp_path):
+    stamps = [100.0, 100.066, 100.132, 103.0]  # last gap 2.87 s > 1.0 s guard
+    made = [_pc2(t, 5 + i, i) for i, t in enumerate(stamps)]
+    bag = _s4_bag(tmp_path / "parking1.bag", [m for m, _ in made])
+    rep = b2n.convert(bag, tmp_path / "s4" / "parking1")
+    assert rep["frames"] == 4 and rep["points"] == 5 + 6 + 7 + 8
+    ld = s4.Super4DRLoader(tmp_path / "s4", "parking1")
+    assert len(ld) == 4 and len(list(ld)) == 4
+    f = ld[1]
+    _, a = made[1]
+    assert f.dataset == "super4dr" and f.session == "parking1" and f.frame_id == "parking1/000001"
+    assert f.points.dtype == np.float32 and f.points.shape == (6, 5)
+    # measured rotation: x_c = -y_car, y_c = x_car, z_c = z_car
+    assert np.allclose(f.points[:, 0], -a["y"]) and np.allclose(f.points[:, 1], a["x"])
+    assert np.allclose(f.points[:, 2], a["z"])
+    assert np.allclose(f.points[:, 3], a["velocity"]) and np.allclose(f.points[:, 4], a["snr"])
+    assert np.allclose(f.extras["power"], a["power"])
+    assert np.array_equal(f.extras["motion_state"], a["motion_state"].astype(np.float32))
+    assert f.timestamp == pytest.approx(100.066)
+    pairs = list(ld.pairs(stride=1))
+    assert len(pairs) == 2 and ld.skipped_pairs == 1
+    assert ld.meta["R_canonical_from_car"] == s4.R_CANONICAL_FROM_CAR.tolist()
+
+
+@pytest.mark.parametrize(
+    "kind",
+    ["fields", "frame_id", "nonmono", "empty"],
+)
+def test_super4dr_convert_rejects(tmp_path, kind):
+    if kind == "fields":
+        bad = tuple((n, d, o) if n != "snr" else ("SNR", d, o) for n, d, o in s4.FIELDS)
+        msgs = [_pc2(1.0, 3, 0, fields=bad)[0]]
+    elif kind == "frame_id":
+        msgs = [_pc2(1.0, 3, 0, frame_id="radar")[0]]
+    elif kind == "nonmono":
+        msgs = [_pc2(2.0, 3, 0)[0], _pc2(1.5, 3, 1)[0]]
+    else:
+        msgs = [_pc2(1.0, 0, 0)[0]]
+    bag = _s4_bag(tmp_path / "x.bag", msgs)
+    with pytest.raises(ValueError):
+        b2n.convert(bag, tmp_path / "out")
+    assert not (tmp_path / "out" / s4.NPZ_NAME).exists()
+
+
+def test_super4dr_missing_npz_and_unknown_sequence(tmp_path):
+    with pytest.raises(FileNotFoundError, match="bag_to_npz"):
+        s4.Super4DRLoader(tmp_path, "gym")
+    with pytest.raises(ValueError, match="unknown Super4DR sequence"):
+        s4.Super4DRLoader(tmp_path, "fog0")

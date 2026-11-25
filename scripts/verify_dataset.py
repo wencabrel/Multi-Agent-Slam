@@ -49,7 +49,8 @@ def bev_png(xy: np.ndarray, title: str, out: Path) -> None:
     out.parent.mkdir(parents=True, exist_ok=True)
     fig, ax = plt.subplots(figsize=(6, 6))
     ax.scatter(xy[:, 1], xy[:, 0], s=1)
-    ax.set_xlabel("y (m)")
+    ax.invert_xaxis()  # y points left: driver's-eye view, not mirrored
+    ax.set_xlabel("y (m, left)")
     ax.set_ylabel("x (m, forward)")
     ax.set_title(title)
     ax.set_aspect("equal")
@@ -116,9 +117,24 @@ def verify_tj(root: Path, out_dir: Path) -> None:
     bev_png(pts[:, :2], f"TJ4DRadSet velodyne/{ids[0]}", out_dir / "tj4dradset.png")
 
 
+def verify_super4dr(root: Path, out_dir: Path) -> None:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from core.pipeline.datasets.super4dr import NPZ_NAME, SEQUENCES
+
+    for s in SEQUENCES:
+        need(root / s / f"{s}.bag")
+        need(root / s / NPZ_NAME)
+    with np.load(root / "parking1" / NPZ_NAME, allow_pickle=False) as z:
+        xyz = z["xyz"][z["offsets"][100] : z["offsets"][101]]
+    print(
+        f"super4dr: {len(SEQUENCES)} sequences, bag + {NPZ_NAME} present (Fog0/Fog1 not in release)"
+    )
+    bev_png(xyz[:, :2], "Super4DR parking1 frame 100 (canonical frame)", out_dir / "super4dr.png")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--dataset", required=True, choices=["ntu4dradlm", "tj4dradset"])
+    ap.add_argument("--dataset", required=True, choices=["ntu4dradlm", "tj4dradset", "super4dr"])
     ap.add_argument("--data-root", required=True, type=Path)
     ap.add_argument("--out-dir", type=Path, default=Path("outputs/dataset_verify"))
     ap.add_argument(
@@ -128,7 +144,9 @@ def main() -> None:
     )
     a = ap.parse_args()
     need(a.data_root)
-    {"ntu4dradlm": verify_ntu, "tj4dradset": verify_tj}[a.dataset](a.data_root, a.out_dir)
+    {"ntu4dradlm": verify_ntu, "tj4dradset": verify_tj, "super4dr": verify_super4dr}[a.dataset](
+        a.data_root, a.out_dir
+    )
     if a.loaders:
         verify_loaders(a.dataset, a.data_root)
     print("OK")
@@ -158,6 +176,14 @@ def verify_loaders(dataset: str, root: Path) -> None:
         for traj in TRAJECTORIES:
             loader = NTU4DRadLMLoader(root, traj)
             _frame_stats(f"loader {traj}", iter(loader), len(loader))
+    elif dataset == "super4dr":
+        from core.pipeline.datasets.super4dr import SEQUENCES, Super4DRLoader
+
+        for s in SEQUENCES:
+            loader = Super4DRLoader(root, s)
+            _frame_stats(f"loader {s}", iter(loader), len(loader))
+            n_pairs = sum(1 for _ in loader.pairs())
+            print(f"   pairs(stride=1): {n_pairs}, skipped (gap > 1 s): {loader.skipped_pairs}")
     else:
         from core.pipeline.datasets.tj4dradset import TJ4DRadSetLoader
 
