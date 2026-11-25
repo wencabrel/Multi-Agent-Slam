@@ -103,7 +103,24 @@ def integrate(scan_t, scan_v, imu_t, gyro_r, acc_r):
     return p, R_scan, info
 
 
-def _read(bag_paths, radar_topic, imu_topic, fields_fn):
+def process_scan(xyz, vr, pw, fov, height=(-3.0, 3.0)):
+    """One scan -> (radar-frame velocity or nan, Doppler-inlier static points [n, 5] float32).
+    Done at read time so raw scans are never all held in memory (crash on 2026-11-25)."""
+    rng = np.linalg.norm(xyz, axis=1)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        az = np.degrees(np.arctan2(xyz[:, 1], xyz[:, 0]))
+        el = np.degrees(np.arcsin(np.clip(xyz[:, 2] / rng, -1, 1)))
+    ok = np.isfinite(xyz).all(1) & np.isfinite(vr) & (rng > 0.5) & (rng <= fov["max_range_m"])
+    ok &= (np.abs(az) <= fov["az_half_fov_deg"]) & (np.abs(el) <= fov["el_half_fov_deg"])
+    res = scan_lsq(xyz[ok], vr[ok]) if ok.sum() >= 3 else None
+    if res is None:
+        return np.full(3, np.nan), np.zeros((0, 5), np.float32)
+    sel = np.flatnonzero(ok)[res[1]]  # Doppler-consistent = static (no oracle)
+    sel = sel[(xyz[sel, 2] >= height[0]) & (xyz[sel, 2] <= height[1])]
+    return res[0], np.c_[xyz[sel], pw[sel], rng[sel]].astype(np.float32)
+
+
+def _read(bag_paths, radar_topic, imu_topic, fields_fn, fov):
     from rosbags.rosbag1 import Reader
     from rosbags.typesys import Stores, get_typestore
 
@@ -119,33 +136,18 @@ def _read(bag_paths, radar_topic, imu_topic, fields_fn):
                     w, a = m.angular_velocity, m.linear_acceleration
                     imu.append((t, w.x, w.y, w.z, a.x, a.y, a.z))
                 else:
-                    xyz, vr, pw = fields_fn(m)
-                    scans.append((t, xyz, vr, pw))
+                    v, pts = process_scan(*fields_fn(m), fov)
+                    scans.append((t, v, pts))
     imu = np.array(sorted(imu))
     scans.sort(key=lambda s: s[0])
     return scans, imu
 
 
-def run(scans, imu, R_radar_imu, fov, height=(-3.0, 3.0)):
+def run(scans, imu, R_radar_imu):
+    """scans: [(t, v_radar or nan, static points)] already processed at read time."""
     t = np.array([s[0] for s in scans])
-    v = np.full((len(scans), 3), np.nan)
-    n_in = np.zeros(len(scans), int)
-    pts = []
-    for k, (_, xyz, vr, pw) in enumerate(scans):
-        rng = np.linalg.norm(xyz, axis=1)
-        with np.errstate(invalid="ignore", divide="ignore"):
-            az = np.degrees(np.arctan2(xyz[:, 1], xyz[:, 0]))
-            el = np.degrees(np.arcsin(np.clip(xyz[:, 2] / rng, -1, 1)))
-        ok = np.isfinite(xyz).all(1) & np.isfinite(vr) & (rng > 0.5) & (rng <= fov["max_range_m"])
-        ok &= (np.abs(az) <= fov["az_half_fov_deg"]) & (np.abs(el) <= fov["el_half_fov_deg"])
-        res = scan_lsq(xyz[ok], vr[ok]) if ok.sum() >= 3 else None
-        if res is not None:
-            v[k], n_in[k] = res[0], int(res[1].sum())
-            sel = np.flatnonzero(ok)[res[1]]  # Doppler-consistent = static (no oracle)
-            sel = sel[(xyz[sel, 2] >= height[0]) & (xyz[sel, 2] <= height[1])]
-            pts.append(np.c_[xyz[sel], pw[sel], rng[sel]].astype(np.float32))
-        else:
-            pts.append(np.zeros((0, 5), np.float32))
+    v = np.array([s[1] for s in scans])
+    pts = [s[2] for s in scans]
     gyro = imu[:, 1:4] @ R_radar_imu.T
     acc = imu[:, 4:7] @ R_radar_imu.T
     p, R, info = integrate(t, v, imu[:, 0], gyro, acc)
@@ -156,7 +158,7 @@ def run(scans, imu, R_radar_imu, fov, height=(-3.0, 3.0)):
             p=p,
             R=R,
             v_radar=v,
-            n_inliers=n_in,
+            n_inliers=np.array([len(x) for x in pts]),
             pts=np.concatenate(pts),
             offsets=np.r_[0, np.cumsum([len(x) for x in pts])],
         ),
@@ -202,7 +204,7 @@ def main() -> None:
             return xyz, arr["d"].astype(float), arr["p"].astype(float)
 
         scans, imu = _read(
-            [repo / cfg["data_root"] / f"{seq}.bag"], fov["topic"], "/x36d/imu_raw", fields
+            [repo / cfg["data_root"] / f"{seq}.bag"], fov["topic"], "/x36d/imu_raw", fields, fov
         )
         name = f"snail_{a.role}_oculii"
     else:
@@ -217,9 +219,9 @@ def main() -> None:
             return xyz, ch["Doppler"], ch["Power"]
 
         bags = sorted((repo / "data/ntu4dradlm" / a.traj).glob("*.bag"))
-        scans, imu = _read(bags, "/radar_enhanced_pcl", "/vectornav/imu", fields)
+        scans, imu = _read(bags, "/radar_enhanced_pcl", "/vectornav/imu", fields, fov)
         name = f"ntu_{a.traj}_oculii"
-    res, info = run(scans, imu, R_radar_imu, fov)
+    res, info = run(scans, imu, R_radar_imu)
     np.savez(out / f"odom_{name}.npz", **res)
     print(json.dumps({"session": name, **info}), flush=True)
 
