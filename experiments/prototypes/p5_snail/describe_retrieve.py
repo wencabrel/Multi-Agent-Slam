@@ -61,7 +61,8 @@ def sc_distance(q, qocc, db, dbocc):
 
 
 def load_descriptors(path: Path, dcfg: dict):
-    z = np.load(path, allow_pickle=False)
+    with np.load(path, allow_pickle=False) as zf:  # read each array once (see describe_suite.load)
+        z = {k: zf[k] for k in zf.files}
     off = z["offsets"]
     G, P, OCC = [], [], []
     for i in range(len(off) - 1):

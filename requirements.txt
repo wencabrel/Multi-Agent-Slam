@@ -23,3 +23,4 @@ black==24.1.1
 ruff==0.1.14
 # Rosbag handling for Super4DR self-collected bag:
 rosbags==0.9.22
+scikit-image==0.22.0      # P5 prototype baselines (RING Radon transform), ADR 0010
