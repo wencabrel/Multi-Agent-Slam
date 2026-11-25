@@ -1,0 +1,71 @@
+# Aspect-dependence test (docs/design/aspect_dependence_test.md). Every value under
+# `choices` is a DRAFT choice listed in the design doc for Ken's sign-off.
+data_root: data/snail_radar
+out_dir: outputs/aspect_test
+
+sessions:            # role -> sequence (full_trajs/<seq>/utm50r_T_xt32.txt, <seq>.bag)
+  R: 20240113/data2  # iaf anticlockwise
+  S: 20240113/data3  # iaf clockwise, same day
+  D: 20231201/data2  # iaf clockwise, different day
+
+choices:
+  voxel_m: 2.0
+  sensitivity_voxel_m: [1.0, 4.0]
+  k_sigma: 3.0
+  sensitivity_k_sigma: [2.0]
+  v_min_mps: 1.0
+  min_frames: 3
+  range_bin_m: 5.0
+  azimuth_bin_deg: 5.0
+  min_bin_count: 100          # strength-table bins with fewer static points are dropped
+  table_sample_per_session: 3000000
+  same_cos: 0.5               # same side if cos(bearing diff) > same_cos; opposite if < -same_cos
+  block_m: 50.0
+  n_boot: 2000
+  seed: 0
+  min_voxels: 200
+  max_interp_gap_s: 0.5
+
+# Sensors. Spec values: SNAIL hardware page + Oculii Eagle manual 0.5.41 (azimuth -56.5..56.5).
+# Extrinsics: https://github.com/snail-radar/dataset_tools/tree/main/matlab (fetched 2026-11-25).
+#   body_R_xt32 (Body_T_Xt32.m), x36d_R_xt32 (Body_T_X36d.m),
+#   body_R_x36d = body_R_xt32 @ x36d_R_xt32.T, body_R_sensor = body_R_x36d @ x36d_R_sensor.
+body_R_xt32: [[0, -1, 0], [1, 0, 0], [0, 0, 1]]
+x36d_R_xt32:
+  - [-0.001402106, -0.999967799, 0.007901562]
+  - [0.999997759, -0.001414596, -0.001575345]
+  - [0.001586472, 0.007899336, 0.999967541]
+
+sensors:
+  oculii:
+    topic: /radar_enhanced_pcl2
+    strength: Power           # SNR in dB (manual)
+    doppler: Doppler
+    az_half_fov_deg: 56.5
+    el_half_fov_deg: 22.5
+    max_range_m: 400.0
+    az_accuracy_deg: 0.44
+    body_p_sensor: [0.07, 0.0, -0.115]      # Body_T_Oculii.m
+    x36d_R_sensor:                          # Body_T_Oculii.m 'refined' (all dates)
+      default:
+        - [0.999829834123514, 0.0183936527785399, -0.001405821470991]
+        - [-0.0183512882701082, 0.999498727400647, 0.0257977546176971]
+        - [0.00187963171211191, -0.0257675660851007, 0.999666194048132]
+  ars548:
+    topic: /ars548
+    strength: intensity       # units not verified: within-sensor differences only
+    doppler: doppler
+    az_half_fov_deg: 60.0
+    el_half_fov_deg: 20.0
+    max_range_m: 300.0
+    az_accuracy_deg: 0.2
+    body_p_sensor: [0.0, 0.0, 0.07]         # Body_T_Ars548.m
+    x36d_R_sensor:                          # Body_T_Ars548.m, branch by date
+      "20231201":                           # 20231201 <= date < 20231208
+        - [0.99888971377047, 0.0432636174020788, -0.0186440106424698]
+        - [-0.0432064520575256, 0.999060179650875, 0.00345831412160802]
+        - [0.0187761078008922, -0.00264893285107753, 0.999820204302054]
+      "20240113":                           # date >= 20240113 ("all the rest")
+        - [0.998536832685765, 0.0494527313667313, -0.0218774114156895]
+        - [-0.0494029253854064, 0.998774972684787, 0.00281156573196022]
+        - [0.0219896505939817, -0.0017266438170843, 0.999756707388295]
