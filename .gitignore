@@ -61,3 +61,17 @@ Thumbs.db
 # Local
 local_config.yaml
 scratch/
+
+# Never committed (Ken, 2026-11-25): docs, media, logs stay local only
+*.md
+*.MD
+*.pdf
+*.PDF
+*.png
+*.PNG
+*.jpg
+*.JPG
+*.jpeg
+*.JPEG
+*.log
+*.LOG
