@@ -29,12 +29,16 @@ pipeline() {  # variant, cache suffix ("" oracle | "_ro"), gate (0|1), odometry 
   $G/evaluate_suite.py --repo . --variant "${v}_f6" --pairs $PS $PN 2>&1 | grep -v -i warn | cut -c1-200
 }
 
+MODE=${1:-all}  # all | ro (real-odometry pipeline only; odometry + caches already built)
+if [ "$MODE" = all ]; then
 log "SNAIL odometry (one at a time)"
 for r in R S D; do $P/radar_odometry.py --repo . snail --role $r | cut -c1-220; log "odometry $r done"; done
 log "odometry caches"
 for n in $N; do echo "$P/make_odom_cache.py --repo . --name $n"; done | xargs -P 2 -I{} bash -c '{} > /dev/null || echo "CACHE FAILED: {}"'
 log "ODOMETRY DRIFT"; $P/odometry_drift.py --repo . --names $N
+fi
 pipeline ro_win150c100 _ro 0 odom      # Limit 1: real odometry, no gate
-pipeline f7_win150c100 "" 1 gt         # F7: floor gate, oracle odometry
-pipeline rof7_win150c100 _ro 1 odom    # both
+if [ "$MODE" = all ]; then
+pipeline f7_win150c100 "" 1 gt         # F7: floor gate, oracle odometry (2026-11-25: no gain -> rof7 dropped)
+fi
 log "ALL-DONE"

@@ -9,11 +9,15 @@ Pre-registered in docs/design/p5_snail_prototype.md ("Limit 1"). No ground truth
     yaw 0;
   * position: trapezoidal integration of world-frame velocity between scans.
 IMU -> radar rotation: SNAIL from the official extrinsics (aspect_test.yaml: X36D -> body -> Oculii);
-NTU from data/ntu4dradlm/calib/calib_radar_to_imu.txt (p_imu = R p_radar). Writes per session
+NTU: default IMU is the Livox built-in raw IMU (/livox/imu) via calib_radar_to_livox.txt (p_l = R p_r;
+Livox IMU axes == Livox point frame, verified: yaw-axis rate corr 0.9956 vs VectorNav). The VectorNav
+(/vectornav/imu, calib_radar_to_imu.txt) publishes filter-COMPENSATED rates whose bias wanders
++-0.4 deg/s over minutes (measured 2026-11-25 vs gt_odom and GPS course: 100 deg heading excursions on
+loop1), while the Livox raw bias is constant (-0.02..-0.08 deg/s per 60 s window). Writes per session
 odom_<name>.npz: t, p [N,3], R [N,3,3], v_radar [N,3], n_inliers [N].
 
 usage: python -I .../radar_odometry.py --repo . snail --role R
-       python -I .../radar_odometry.py --repo . ntu --traj loop1
+       python -I .../radar_odometry.py --repo . ntu --traj loop1 [--imu livox|vectornav]
 """
 
 from __future__ import annotations
@@ -185,6 +189,7 @@ def main() -> None:
     a1.add_argument("--role", required=True)
     a2 = sp.add_parser("ntu")
     a2.add_argument("--traj", required=True)
+    a2.add_argument("--imu", choices=("livox", "vectornav"), default="livox")
     a = ap.parse_args()
     repo = a.repo.resolve()
     ext = yaml.safe_load((repo / "experiments/configs/aspect_test.yaml").read_text())
@@ -219,10 +224,15 @@ def main() -> None:
         )
         name = f"snail_{a.role}_oculii"
     else:
-        Rri = np.loadtxt(repo / "data/ntu4dradlm/calib/calib_radar_to_imu.txt")[
-            :3, :3
-        ]  # p_imu = R p_radar
-        R_radar_imu = Rri.T
+        if a.imu == "vectornav":
+            Rri = np.loadtxt(repo / "data/ntu4dradlm/calib/calib_radar_to_imu.txt")[:3, :3]
+            R_radar_imu = Rri.T  # p_imu = Rri p_radar
+            imu_topic = "/vectornav/imu"
+        else:
+            txt = (repo / "data/ntu4dradlm/calib/calib_radar_to_livox.txt").read_text()
+            Rlr = np.array(txt.split("R:")[1].split("T:")[0].split(), float).reshape(3, 3)
+            R_radar_imu = Rlr.T  # p_l = Rlr p_r; Livox IMU axes == Livox point frame
+            imu_topic = "/livox/imu"
 
         def fields(m):
             xyz = np.array([(p.x, p.y, p.z) for p in m.points], float).reshape(-1, 3)
@@ -230,12 +240,13 @@ def main() -> None:
             return xyz, ch["Doppler"], ch["Power"]
 
         bags = sorted((repo / "data/ntu4dradlm" / a.traj).glob("*.bag"))
-        scans, imu = _read(bags, "/radar_enhanced_pcl", "/vectornav/imu", fields, fov)
-        name = f"ntu_{a.traj}_oculii"
-    # NTU /vectornav/imu: filter-compensated rates. Measured 2026-11-25: the stationary-start mean
-    # (-0.12..+0.19 deg/s) is a transient, not the driving bias; raw net heading matches gt_odom
-    # (loop2 -447 vs -446 deg). SNAIL /x36d/imu_raw is raw: stationary bias estimate kept.
-    res, info = run(scans, imu, R_radar_imu, estimate_bias=(a.ds == "snail"))
+        scans, imu = _read(bags, "/radar_enhanced_pcl", imu_topic, fields, fov)
+        name = f"ntu_{a.traj}_oculii" + ("_vn" if a.imu == "vectornav" else "")
+    # Raw gyros (SNAIL X36D, NTU Livox): bias = stationary-start mean. NTU VectorNav rates are already
+    # filter-compensated (its stationary-start mean is a transient), so no bias is subtracted there.
+    raw = a.ds == "snail" or a.imu == "livox"
+    res, info = run(scans, imu, R_radar_imu, estimate_bias=raw)
+    info["imu"] = "x36d_raw" if a.ds == "snail" else a.imu
     np.savez(out / f"odom_{name}.npz", **res)
     print(json.dumps({"session": name, **info}), flush=True)
 
