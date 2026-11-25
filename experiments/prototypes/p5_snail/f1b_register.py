@@ -92,15 +92,64 @@ def score_matrix(Qxy: list, Dxy: list, chunk: int = 24):
     return dist, brot, bsh
 
 
+def disc_mask() -> np.ndarray:
+    """Footprint of every raster: cells whose centres lie within HALF of the origin."""
+    c = (np.arange(PAD) + 0.5) * CELL - HALF
+    m = (c[:, None] ** 2 + c[None, :] ** 2) <= HALF**2
+    m[NG:, :] = False
+    m[:, NG:] = False
+    return m.astype(np.float32)
+
+
+def score_matrix_ncc(Qxy: list, Dxy: list, chunk: int = 24):
+    """F3: masked zero-mean NCC (Padfield, IEEE TIP 2012) over the overlapping footprint, for every
+    rotation and every shift within +-MAXSHIFT. Binary maps: S_qq = S_q, S_dd = S_d.
+    -> (dist [Nq, Nd], best_rot_deg, best_shift_cells)."""
+    M = torch.tensor(disc_mask(), device=DEV)
+    Mf = torch.fft.rfft2(M)
+    corr = lambda Af, Bf: torch.fft.irfft2(Af.conj() * Bf, s=(PAD, PAD))  # noqa: E731
+    N = corr(Mf, Mf).clamp_min(1.0)  # overlap count per shift
+    D = torch.tensor(np.stack([raster(x) for x in Dxy]), device=DEV) * M
+    Df = torch.fft.rfft2(D)
+    Sd = corr(Mf[None], Df)  # [Nd, P, P]
+    mask = shift_mask()
+    dist = np.ones((len(Qxy), len(Dxy)), np.float32)
+    brot = np.zeros((len(Qxy), len(Dxy)), np.float32)
+    bsh = np.zeros((len(Qxy), len(Dxy), 2), np.int16)
+    for i, q in enumerate(Qxy):
+        Q = torch.tensor(rotations(q), device=DEV) * M
+        Qf = torch.fft.rfft2(Q)
+        Sq = corr(Qf, Mf[None])  # [R, P, P]
+        varq = (Sq - Sq**2 / N).clamp_min(0)
+        for a in range(0, len(Dxy), chunk):
+            Sqd = corr(Qf[:, None], Df[None, a : a + chunk])  # [R, c, P, P]
+            sd = Sd[None, a : a + chunk]
+            num = Sqd - Sq[:, None] * sd / N
+            den = torch.sqrt(varq[:, None] * (sd - sd**2 / N).clamp_min(0))
+            ncc = torch.where(den > 1e-6, num / den.clamp_min(1e-6), torch.zeros_like(num))
+            ncc = ncc.masked_fill(~mask, -1.0)
+            flat = ncc.flatten(2).max(dim=2)
+            best, r = flat.values.max(dim=0)
+            s = flat.indices.gather(0, r[None]).squeeze(0)
+            dist[i, a : a + chunk] = (1 - best).cpu().numpy()
+            brot[i, a : a + chunk] = (r * 360.0 / NROT).cpu().numpy()
+            sx, sy = (s // PAD).cpu().numpy(), (s % PAD).cpu().numpy()
+            bsh[i, a : a + chunk, 0] = np.where(sx > PAD // 2, sx - PAD, sx)
+            bsh[i, a : a + chunk, 1] = np.where(sy > PAD // 2, sy - PAD, sy)
+    return dist, brot, bsh
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--repo", type=Path, required=True)
     ap.add_argument("--variant", required=True)
     ap.add_argument("--pairs", nargs="+", required=True)
+    ap.add_argument("--score", choices=("cosine", "ncc"), default="cosine")
     a = ap.parse_args()
     ds = _suite()
     root = a.repo.resolve() / "outputs/p5_snail/variants"
-    src, dst = root / a.variant, root / f"{a.variant}_reg"
+    src = root / a.variant
+    dst = root / (f"{a.variant}_reg" if a.score == "cosine" else f"{a.variant}_regz")
     dst.mkdir(exist_ok=True)
     for pr in a.pairs:
         qn, dn = pr.split(":")
@@ -109,10 +158,11 @@ def main() -> None:
                 os.symlink(src / n, dst / n)
         Q = [s["xyz"][:, :2].astype(float) for s in ds.load(src / qn / "submaps.npz")]
         D = [s["xyz"][:, :2].astype(float) for s in ds.load(src / dn / "submaps.npz")]
-        dist, brot, bsh = score_matrix(Q, D)
+        fn, tag = (score_matrix, "REG") if a.score == "cosine" else (score_matrix_ncc, "REGZ")
+        dist, brot, bsh = fn(Q, D)
         out = {
-            "REG": dist,
-            "REG_plus_seq": np.minimum(ds.seq_filter(dist, +1), ds.seq_filter(dist, -1)),
+            tag: dist,
+            f"{tag}_plus_seq": np.minimum(ds.seq_filter(dist, +1), ds.seq_filter(dist, -1)),
         }
         np.savez_compressed(dst / f"dist_{qn}__{dn}.npz", **out)
         np.savez_compressed(dst / f"regpose_{qn}__{dn}.npz", rot_deg=brot, shift_cells=bsh)
