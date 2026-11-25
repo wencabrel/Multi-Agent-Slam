@@ -2,6 +2,7 @@
 # Limit 1 (real odometry), F7 (floor gate), and both — sequential, memory-bounded (VS Code crash 2026-11-25).
 set -uo pipefail
 cd "$(git rev-parse --show-toplevel)"
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1  # tiny 3x3 solves: no thread spin
 P="env -u PYTHONPATH .venv/bin/python -I experiments/prototypes/p5_snail"
 G="env -u PYTHONPATH PYTHONNOUSERSITE=1 F1_REG_HALF=100 /home/wen/.local/share/mamba/envs/super4d/bin/python -I experiments/prototypes/p5_snail"
 N="snail_R_oculii snail_S_oculii snail_D_oculii ntu_loop1_oculii ntu_loop2_oculii ntu_loop3_oculii"

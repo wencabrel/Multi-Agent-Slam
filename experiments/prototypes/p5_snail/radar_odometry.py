@@ -126,18 +126,23 @@ def _read(bag_paths, radar_topic, imu_topic, fields_fn, fov):
 
     ts = get_typestore(Stores.ROS1_NOETIC)
     scans, imu = [], []
+    # Two passes per bag (IMU, then radar): reading both interleaved topics in one pass made rosbags
+    # re-read chunks (benchmark: 79 msg/s vs 13,759 radar msgs in 3 s alone; 2026-11-25).
     for bag in bag_paths:
         with Reader(bag) as r:
-            conns = [c for c in r.connections if c.topic in (radar_topic, imu_topic)]
-            for c, _, raw in r.messages(connections=conns):
-                m = ts.deserialize_ros1(raw, c.msgtype)
-                t = m.header.stamp.sec + m.header.stamp.nanosec * 1e-9
-                if c.topic == imu_topic:
-                    w, a = m.angular_velocity, m.linear_acceleration
-                    imu.append((t, w.x, w.y, w.z, a.x, a.y, a.z))
-                else:
-                    v, pts = process_scan(*fields_fn(m), fov)
-                    scans.append((t, v, pts))
+            for topic in (imu_topic, radar_topic):
+                conns = [c for c in r.connections if c.topic == topic]
+                if not conns:  # rosbags treats connections=[] as "no filter"
+                    raise FileNotFoundError(f"{bag}: no {topic}")
+                for c, _, raw in r.messages(connections=conns):
+                    m = ts.deserialize_ros1(raw, c.msgtype)
+                    t = m.header.stamp.sec + m.header.stamp.nanosec * 1e-9
+                    if topic == imu_topic:
+                        w, a = m.angular_velocity, m.linear_acceleration
+                        imu.append((t, w.x, w.y, w.z, a.x, a.y, a.z))
+                    else:
+                        v, pts = process_scan(*fields_fn(m), fov)
+                        scans.append((t, v, pts))
     imu = np.array(sorted(imu))
     scans.sort(key=lambda s: s[0])
     return scans, imu
