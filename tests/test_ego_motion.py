@@ -1,0 +1,134 @@
+"""Tests for core/radar/ego_motion.py (docs/design/ego_motion.md, ADR 0009)."""
+
+import math
+
+import pytest
+
+torch = pytest.importorskip("torch")
+
+from core.radar.ego_motion import (  # noqa: E402
+    EgoMotionDecoder,
+    assert_se3,
+    quat_to_matrix,
+)
+
+
+def _inputs(b, n, d, seed=0):
+    g = torch.Generator().manual_seed(seed)
+    return torch.randn(b, n, d, generator=g), torch.randn(b, n, d, generator=g)
+
+
+@pytest.fixture(scope="module")
+def dec():
+    torch.manual_seed(0)
+    return EgoMotionDecoder(feature_dim=64)
+
+
+def test_shapes(dec):
+    f, m = _inputs(2, 512, 64)
+    o = dec(f, m)
+    assert o.R.shape == (2, 3, 3) and o.t.shape == (2, 3) and o.T.shape == (2, 4, 4)
+    assert o.q.shape == (2, 4) and o.weights.shape == (2, 512) and o.hidden.shape == (2, 128)
+    assert o.sigma is None  # uncertainty head off by default (ADR 0009)
+    assert all(x.dtype == torch.float32 for x in (o.R, o.t, o.T, o.weights, o.hidden))
+
+
+def test_default_dims_match_encoder():
+    dec = EgoMotionDecoder()
+    assert dec.feature_dim == 256 and dec.rot_head[0].in_features == 512  # upstream mp_q 512
+    with pytest.raises(ValueError):
+        dec(*_inputs(1, 8, 64))
+
+
+def test_softmax_weights_sum_to_one(dec):
+    o = dec(*_inputs(3, 100, 64, seed=1))
+    assert torch.allclose(o.weights.sum(-1), torch.ones(3), atol=1e-5)
+    assert (o.weights > 0).all()
+
+
+def test_se3_invariants_random_inputs(dec):
+    for s in range(100):
+        assert_se3(dec(*_inputs(2, 32, 64, seed=s)).T)
+
+
+def test_quat_to_matrix_known_rotations():
+    c, s = math.cos(math.pi / 4), math.sin(math.pi / 4)  # 90 deg about z: q = (cos45, 0, 0, sin45)
+    R = quat_to_matrix(torch.tensor([[1.0, 0, 0, 0], [c, 0, 0, s]]))
+    assert torch.allclose(R[0], torch.eye(3), atol=1e-6)
+    assert torch.allclose(R[1], torch.tensor([[0.0, -1, 0], [1, 0, 0], [0, 0, 1]]), atol=1e-6)
+    # sign invariance q ~ -q, and scale invariance (s = 2 / |q|^2)
+    q = torch.randn(5, 4)
+    assert torch.allclose(quat_to_matrix(q), quat_to_matrix(-3.0 * q), atol=1e-5)
+
+
+def test_identity_init_gives_identity_pose_for_any_input():
+    torch.manual_seed(1)
+    dec = EgoMotionDecoder(feature_dim=64, init_identity=True)
+    o = dec(*_inputs(4, 50, 64, seed=2))
+    assert torch.allclose(o.R, torch.eye(3).expand(4, 3, 3), atol=1e-6)
+    assert torch.allclose(o.t, torch.zeros(4, 3), atol=1e-6)
+
+
+def test_gru_state_propagates(dec):
+    f, m = _inputs(2, 40, 64, seed=3)
+    o1 = dec(f, m)
+    o2 = dec(f, m, o1.hidden)
+    assert not torch.allclose(o1.hidden, o2.hidden)
+    assert not torch.allclose(o1.t, o2.t)  # same frame, different history -> different pose
+    assert torch.allclose(dec(f, m, dec.reset_hidden(2)).t, o1.t)  # None == zeros
+
+
+def test_reset_hidden(dec):
+    h = dec.reset_hidden(3)
+    assert h.shape == (3, 128) and (h == 0).all()
+
+
+def test_weights_follow_eq5_inputs_not_m_hat(dec):
+    """Eq. 5 uses F ⊕ M: the GRU history must not change W."""
+    f, m = _inputs(2, 30, 64, seed=4)
+    o1 = dec(f, m)
+    o2 = dec(f, m, torch.randn(2, 128))
+    assert torch.allclose(o1.weights, o2.weights)
+
+
+def test_permutation_invariance_over_points(dec):
+    f, m = _inputs(2, 60, 64, seed=5)
+    p = torch.randperm(60)
+    o1, o2 = dec(f, m), dec(f[:, p], m[:, p])
+    assert torch.allclose(o1.T, o2.T, atol=1e-5)
+    assert torch.allclose(o1.weights[:, p], o2.weights, atol=1e-6)
+
+
+def test_gradient_flow_every_parameter():
+    torch.manual_seed(2)
+    dec = EgoMotionDecoder(feature_dim=64, uncertainty=True)
+    f, m = _inputs(2, 20, 64, seed=6)
+    f.requires_grad_(True)
+    m.requires_grad_(True)
+    o = dec(f, m, dec(f, m).hidden)  # 2-step unroll: weight_hh multiplies a zero state at step 1
+    (o.t.norm() + o.R.sum() + o.sigma.sum()).backward()
+    for name, p in dec.named_parameters():
+        assert p.grad is not None and torch.isfinite(p.grad).all(), name
+        assert p.grad.abs().sum() > 0, name
+    assert f.grad.abs().sum() > 0 and m.grad.abs().sum() > 0
+
+
+def test_uncertainty_head_logvar_ready():
+    torch.manual_seed(3)
+    dec = EgoMotionDecoder(feature_dim=64, uncertainty=True)
+    s = dec(*_inputs(2, 20, 64, seed=7)).sigma
+    assert s.shape == (2, 6) and torch.isfinite(s.exp()).all() and (s.exp() > 0).all()
+
+
+def test_end_to_end_with_encoder():
+    from core.radar.cluster_encoder import ClusterAwareEncoder
+    from tests.test_cluster_encoder import _frame
+
+    torch.manual_seed(4)
+    enc, dec = ClusterAwareEncoder().eval(), EgoMotionDecoder().eval()
+    src, tgt = _frame(2, 128, [3, 5], 0), _frame(2, 128, [4, 4], 1)
+    with torch.no_grad():
+        e = enc(src, tgt)
+        o = dec(e.f_src, e.motion)
+    assert_se3(o.T)
+    assert o.weights.shape == (2, 128)
