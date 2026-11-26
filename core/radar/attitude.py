@@ -77,6 +77,7 @@ def integrate_mahony(
     omega_thresh: float = OMEGA_THRESH,
     speed_min: float = SPEED_MIN_CRUISE,
     cruise_win: int = CRUISE_WIN,
+    g0: np.ndarray | None = None,
 ) -> np.ndarray:
     """Integrate IMU attitude with gravity-aided feedback.
 
@@ -87,7 +88,8 @@ def integrate_mahony(
     threshold so cruise never fires.
     """
     n = len(t)
-    g0 = acc[:50].mean(axis=0) if len(acc) >= 50 else acc.mean(axis=0)
+    if g0 is None:
+        g0 = acc[:50].mean(axis=0) if len(acc) >= 50 else acc.mean(axis=0)
     R = gravity_align(g0)
     Rs = np.empty((n, 3, 3))
     Rs[0] = R

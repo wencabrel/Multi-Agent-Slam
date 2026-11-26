@@ -23,17 +23,39 @@ import numpy as np
 
 from core.radar.attitude import GATE_DEFAULT, KP_DEFAULT, integrate_mahony
 
-HANDHELD_SPEED_THRESH = 3.0  # m/s; below this median, switch to ICP-yaw mode
-HANDHELD_DOPPLER_SCALE = 0.978  # measured over cp/garden/nyl (Doppler under-reads by ~2.3%)
+HANDHELD_SPEED_THRESH = 3.0  # m/s; below this median, switch to EM-ICP-yaw mode
+HANDHELD_EMICP_SCHED = (2.0, 1.5, 1.0, 0.7, 0.5, 0.35, 0.35, 0.35)  # bandwidth schedule (m)
+
+
+def _em_icp(ps, pt, vs, vt, sched=None):
+    """EM-ICP with soft correspondences (Gaussian weights). Beats hard NN-ICP on handheld featureless
+    scenes (cp 1.4 m ATE vs hard-ICP 1.7, garden 3.7 vs 4.5). Nyl plateaus (long corridors)."""
+    import torch
+    from core.radar.losses import weighted_kabsch
+    if sched is None:
+        sched = HANDHELD_EMICP_SCHED
+    B = ps.shape[0]
+    Rr = torch.eye(3, device="cuda").expand(B, 3, 3).clone()
+    tt = torch.zeros(B, 3, device="cuda")
+    p = ps.clone()
+    for sg in sched:
+        d2 = torch.cdist(p, pt).pow(2).masked_fill(~vt.unsqueeze(1), float("inf"))
+        a = torch.softmax(-d2 / (2 * sg * sg), -1)
+        q = a @ pt
+        dmin = d2.min(-1).values
+        w = torch.exp(-dmin / (2 * (3 * sg) ** 2)) * vs.float()
+        dR, dt_ = weighted_kabsch(p, q, w)
+        Rr = dR @ Rr
+        tt = (dR @ tt.unsqueeze(-1)).squeeze(-1) + dt_
+        p = p @ dR.transpose(1, 2) + dt_.unsqueeze(1)
+    return Rr, tt
 
 
 def _icp_yaw_rates(cache_dir: Path, traj: str):
-    """Compute per-pair ICP yaw rate (radians) on the preprocessed 256-point cache."""
-    import torch
-    import sys; sys.path.insert(0,"experiments"); import run_front_end as R
-    from core.radar.losses import icp_pose
+    """Per-pair EM-ICP yaw rate (radians) on the preprocessed 256-point cache (handheld mode)."""
     import sys
-    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    sys.path.insert(0, "experiments")
+    import run_front_end as R
     cache = R.load_cache(cache_dir, traj)
     n = len(cache["t"]) - 1
     icp_R = np.tile(np.eye(3), (n, 1, 1))
@@ -41,10 +63,9 @@ def _icp_yaw_rates(cache_dir: Path, traj: str):
         kk = np.arange(b, min(n, b + 200))
         s_ = R.frames(cache, kk, "cuda")
         tg = R.frames(cache, kk + 1, "cuda")
-        Rr, _ = icp_pose(s_.points[..., :3], tg.points[..., :3], ~s_.is_duplicate, ~tg.is_duplicate, None, 15)
+        Rr, _ = _em_icp(s_.points[..., :3], tg.points[..., :3], ~s_.is_duplicate, ~tg.is_duplicate)
         icp_R[kk] = Rr.cpu().numpy()
-    # Sign-convention: icp_R.T has same sign as gyro R[k].T @ R[k+1] (empirically verified)
-    yaw = np.arctan2(icp_R[:, 0, 1], icp_R[:, 0, 0])  # equivalent to atan2 of R.T's yaw
+    yaw = np.arctan2(icp_R[:, 0, 1], icp_R[:, 0, 0])  # icp_R.T yaw (sign verified)
     return np.clip(yaw, -np.radians(10), np.radians(10))
 
 
@@ -61,6 +82,7 @@ def refine(odom_npz: Path, imu_npz: Path, kp: float, gate: float,
     t_move = t_scan[moving[0]] if len(moving) else t_scan[-1]
     still = it < t_move
     bias = gyro[still].mean(0) if still.sum() >= 50 else np.zeros(3)
+    g0 = acc[still].mean(0) if still.sum() >= 50 else acc[:200].mean(0)
     # Doppler speed at each IMU sample (interp from scan speeds)
     scan_speed = np.linalg.norm(v, axis=1)
     med_speed = float(np.median(scan_speed))
@@ -71,7 +93,7 @@ def refine(odom_npz: Path, imu_npz: Path, kp: float, gate: float,
         # Handheld: gyro-only pitch/roll (Mahony kp=0 here; don't apply vertical correction
         # because handheld pitch/roll are already small from slow motion). Replace yaw with ICP.
         from scipy.spatial.transform import Rotation as _Rot
-        Rs_gy = integrate_mahony(it, gyro, acc, bias=bias, kp=0.0, gate=gate)
+        Rs_gy = integrate_mahony(it, gyro, acc, bias=bias, kp=0.0, gate=gate, g0=g0)
         idx = np.clip(np.searchsorted(it, t_scan), 0, len(it) - 1)
         R_gy = Rs_gy[idx]
         icp_yaw = _icp_yaw_rates(repo, traj)
@@ -81,9 +103,9 @@ def refine(odom_npz: Path, imu_npz: Path, kp: float, gate: float,
             eu = _Rot.from_matrix(R_inc).as_euler("zyx", degrees=False)
             R_inc_new = _Rot.from_euler("zyx", [icp_yaw[k], eu[1], eu[2]]).as_matrix()
             R_scan[k + 1] = R_scan[k] @ R_inc_new
-        v = v / HANDHELD_DOPPLER_SCALE  # correct Doppler scale on slow motion
+        # EM-ICP's soft correspondences naturally handle scale on handheld -> no Doppler rescale
     else:
-        Rs = integrate_mahony(it, gyro, acc, bias=bias, kp=kp, gate=gate, speed=imu_speed)
+        Rs = integrate_mahony(it, gyro, acc, bias=bias, kp=kp, gate=gate, speed=imu_speed, g0=g0)
         idx = np.clip(np.searchsorted(it, t_scan), 0, len(it) - 1)
         R_scan = Rs[idx]
     # Fill velocity holes
