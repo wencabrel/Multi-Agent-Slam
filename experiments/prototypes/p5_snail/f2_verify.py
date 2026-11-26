@@ -226,8 +226,13 @@ def main() -> None:
     ap.add_argument("--pool", type=int, default=None, help="F12: pool anchors of queries within N")
     ap.add_argument("--wide", action="store_true", help="F14: wide anchors (f10_refine --wide)")
     ap.add_argument("--local", action="store_true", help="F15: trajectory-local association")
+    ap.add_argument("--tol-deg", type=float, default=None, help="override TOL_DEG for prediction gating")
+    ap.add_argument("--tolerance-m", type=float, default=None, help="override TOL_M for prediction gating")
     ap.add_argument("--tol-m", type=float, default=TOL_M, help="F8 position tolerance (calibrated)")
     a = ap.parse_args()
+    g = globals()
+    if a.tol_deg is not None: g["TOL_DEG"] = a.tol_deg
+    if a.tolerance_m is not None: g["TOL_M"] = a.tolerance_m
     root = a.repo.resolve() / "outputs/p5_snail/variants"
     src, reg = root / a.variant, root / f"{a.variant}_reg"
     dst = root / (
