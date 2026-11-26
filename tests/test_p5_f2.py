@@ -167,3 +167,49 @@ def test_f11_common_delta_absorbs_anchor_rotation_error_and_rejects_decoy():
         f2.TOL_M = saved
     assert f11[q, true_c[q]] > f9[q, true_c[q]]
     assert np.argmax(f11[q]) == true_c[q]
+
+
+def _f12_scene(seed=0):
+    oq, od, rot_deg, shift = _scene()
+    n = len(oq["xy"])
+    true_c = {q: n - 1 - q for q in range(n)}
+    g = np.random.default_rng(seed)
+    score = g.uniform(0.1, 0.4, (n, n))
+    for q, c in true_c.items():
+        score[q, c] = 0.6
+    rot_deg, shift = _arbitrary(oq, od, rot_deg, shift, true_c, seed)
+    return oq, od, rot_deg, shift, score, true_c
+
+
+def test_f12_pool0_equals_f11():
+    oq, od, rot_deg, shift, score, _ = _f12_scene(seed=3)
+    for topk in (3, 12):
+        f11 = f2.f2_scores(
+            score, rot_deg, shift, oq, od, topk=topk, w=2, step=3, symmetric=True, delta=True
+        )
+        f12 = f2.f12_scores(score, rot_deg, shift, oq, od, pool=0, topk=topk, w=2, step=3)
+        assert np.allclose(f11, f12)
+
+
+def test_f12_pool_recovers_query_whose_shortlist_misses_the_true_place():
+    oq, od, rot_deg, shift, score, true_c = _f12_scene(seed=1)
+    n = len(oq["xy"])
+    q = 6
+    for c in range(true_c[q] - 1, true_c[q] + 2):  # true place drops out of q's top-3 shortlist
+        score[q, c] = 0.05
+    f11 = f2.f2_scores(score, rot_deg, shift, oq, od, topk=3, w=2, step=3, symmetric=True, delta=True)
+    f12 = f2.f12_scores(score, rot_deg, shift, oq, od, pool=1, topk=3, w=2, step=3)
+    assert np.argmax(f11[q]) != true_c[q]
+    assert np.argmax(f12[q]) == true_c[q]  # neighbour q+-1's correct anchor, transported to q
+
+
+def test_f15_local_association_ignores_loop_seam_in_drifted_odometry():
+    oq, od, rot_deg, shift, score, true_c = _f12_scene(seed=4)
+    n = len(oq["xy"])
+    od = dict(xy=od["xy"].copy(), yaw=od["yaw"].copy())
+    od["xy"][0] = od["xy"][n - 1] + 0.5  # drifted loop: start coincides with end in odometry frame
+    glob = f2.f12_scores(score, rot_deg, shift, oq, od, pool=1, topk=3, w=2, step=3)
+    loc = f2.f12_scores(score, rot_deg, shift, oq, od, pool=1, topk=3, w=2, step=3, local=True)
+    assert np.argmax(glob[0]) == 0  # bug reproduced: global nearest snaps across the seam
+    for q in range(0, 3):  # true places near the database's end (n-1-q)
+        assert np.argmax(loc[q]) == true_c[q]

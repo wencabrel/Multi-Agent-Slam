@@ -67,6 +67,7 @@ def build(
     cap: int | None,
     lookback: float,
     min_z: float = -np.inf,
+    min_az: float = 0.0,
 ):
     z = np.load(cache, allow_pickle=False)
     pts, off, R, p = z["pts"], z["offsets"], z["R"], z["p"]
@@ -84,6 +85,8 @@ def build(
         for j in sel:
             q = pts[off[j] : off[j + 1]]
             q = q[q[:, 2] >= min_z]  # F7 floor gate (sensor frame); -inf = off
+            if min_az > 0:  # F16 aspect gate: side-looking returns only (sensor frame, degrees)
+                q = q[np.abs(np.degrees(np.arctan2(q[:, 1], q[:, 0]))) >= min_az]
             chunks.append(((q[:, :3].astype(np.float64) @ R[j].T + p[j]) - p[k]) @ R[k])
             raw.append(q[:, 3])
             norm.append(q[:, 4])
@@ -125,11 +128,13 @@ def main() -> None:
     ap.add_argument("--cap", type=int, default=None)
     ap.add_argument("--lookback", type=float, default=150.0)
     ap.add_argument("--min-z", type=float, default=-np.inf, help="F7: drop sensor-frame z below")
+    ap.add_argument("--min-azimuth", type=float, default=0.0, help="F16: keep |azimuth| >= deg")
     a = ap.parse_args()
     repo = a.repo.resolve()
     cache = a.cache if a.cache.is_absolute() else repo / a.cache
     sub, gt, odom, rep = build(
-        cache, a.mode, a.spacing, a.half_window, a.crop, a.voxel, a.cap, a.lookback, a.min_z
+        cache, a.mode, a.spacing, a.half_window, a.crop, a.voxel, a.cap, a.lookback, a.min_z,
+        a.min_azimuth,
     )
     d = repo / "outputs/p5_snail/variants" / a.name / cache.stem
     d.mkdir(parents=True, exist_ok=True)

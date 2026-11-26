@@ -24,10 +24,13 @@ HERE = Path(__file__).resolve().parent
 DEV = "cuda" if torch.cuda.is_available() else "cpu"
 CELL, HALF, MAXSHIFT_M, TOPK = 0.5, 100.0, 20.0, 20
 DTH = np.arange(-3.0, 3.0 + 1e-9, 0.25)
+# F14 (--wide): opposite-direction score peaks sit 10-50 m along track from the query, beyond the
+# +-20 m search, so the anchor shift saturates; widen shift to +-50 m and rotation to +-10 deg.
+WIDE_SHIFT_M, WIDE_DTH = 50.0, np.arange(-10.0, 10.0 + 1e-9, 0.25)
 NG = int(2 * HALF / CELL)
 MS = int(MAXSHIFT_M / CELL)
 PAD = 512
-assert PAD >= NG + MS
+assert PAD >= NG + int(WIDE_SHIFT_M / CELL)  # circular correlation exact for both windows
 
 
 def _load(name):
@@ -52,18 +55,18 @@ def raster_rot(xy: torch.Tensor, th_deg: torch.Tensor) -> torch.Tensor:
     return img
 
 
-def shift_mask() -> torch.Tensor:
-    idx = np.r_[0 : MS + 1, PAD - MS : PAD]
+def shift_mask(ms: int = MS) -> torch.Tensor:
+    idx = np.r_[0 : ms + 1, PAD - ms : PAD]
     m = torch.zeros(PAD, PAD, dtype=torch.bool)
     m[np.ix_(idx, idx)] = True
     return m.to(DEV)
 
 
-def refine_pairs(Qxy, Dxy, pairs, rot0):
+def refine_pairs(Qxy, Dxy, pairs, rot0, wide=False):
     """pairs [M, 2] (q, d) indices; rot0 [Nq, Nd] coarse rotation (deg). -> rot [M], shift_m [M, 2].
     Pairs are processed grouped by q so each query raster set is built once per candidate."""
-    mask = shift_mask()
-    dth = torch.tensor(DTH, device=DEV, dtype=torch.float32)
+    mask = shift_mask(int(WIDE_SHIFT_M / CELL) if wide else MS)
+    dth = torch.tensor(WIDE_DTH if wide else DTH, device=DEV, dtype=torch.float32)
     rot = np.zeros(len(pairs), np.float32)
     sh = np.zeros((len(pairs), 2), np.float32)
     Dcache, xq_q, xq = {}, None, None
@@ -89,11 +92,11 @@ def refine_pairs(Qxy, Dxy, pairs, rot0):
     return rot, sh
 
 
-def refine(Qxy, Dxy, cand, rot0):
-    """cand [Nq, K] db indices -> rot [Nq, K], shift_m [Nq, K, 2] (anchor refinement, F10)."""
+def refine(Qxy, Dxy, cand, rot0, wide=False):
+    """cand [Nq, K] db indices -> rot [Nq, K], shift_m [Nq, K, 2] (anchor refinement, F10/F14)."""
     nq, k = cand.shape
     pairs = np.c_[np.repeat(np.arange(nq), k), cand.ravel()]
-    rot, sh = refine_pairs(Qxy, Dxy, pairs, rot0)
+    rot, sh = refine_pairs(Qxy, Dxy, pairs, rot0, wide)
     return rot.reshape(nq, k), sh.reshape(nq, k, 2)
 
 
@@ -102,6 +105,7 @@ def main() -> None:
     ap.add_argument("--repo", type=Path, required=True)
     ap.add_argument("--variant", required=True)
     ap.add_argument("--pairs", nargs="+", required=True)
+    ap.add_argument("--wide", action="store_true", help="F14: +-50 m shift, +-10 deg rotation")
     a = ap.parse_args()
     ds = _load("describe_suite")
     root = a.repo.resolve() / "outputs/p5_snail/variants"
@@ -113,8 +117,9 @@ def main() -> None:
         rot0 = np.load(reg / f"regpose_{qn}__{dn}.npz")["rot_deg"]
         Q = [s["xyz"][:, :2].astype(np.float32) for s in ds.load(src / qn / "submaps.npz")]
         D = [s["xyz"][:, :2].astype(np.float32) for s in ds.load(src / dn / "submaps.npz")]
-        rot, sh = refine(Q, D, cand, rot0)
-        np.savez_compressed(reg / f"refpose_{qn}__{dn}.npz", cand=cand, rot_deg=rot, shift_m=sh)
+        rot, sh = refine(Q, D, cand, rot0, a.wide)
+        tag = "refpose_wide" if a.wide else "refpose"
+        np.savez_compressed(reg / f"{tag}_{qn}__{dn}.npz", cand=cand, rot_deg=rot, shift_m=sh)
         print(json.dumps({"pair": pr, "queries": len(Q)}), flush=True)
 
 
