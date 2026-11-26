@@ -61,3 +61,40 @@ def test_feedback_does_not_disturb_yaw():
     yaw_no = Rotation.from_matrix(R_no[-1]).as_euler("zyx")[0]
     yaw_fb = Rotation.from_matrix(R_fb[-1]).as_euler("zyx")[0]
     assert abs(yaw_no - yaw_fb) < 1e-3  # feedback is tilt-only
+
+
+def test_cruise_mode_activates_only_above_speed_threshold():
+    """Cruise kp fires only when speed > SPEED_MIN_CRUISE AND motion is smooth."""
+    n = 2000
+    t = np.arange(n) / 200.0  # 200 Hz, 10 s
+    bias = np.array([0.0, 0.05, 0.0])
+    gyro = np.tile(bias, (n, 1))
+    acc = np.tile([0, 0, 9.81], (n, 1))
+    from core.radar.attitude import SPEED_MIN_CRUISE, integrate_mahony
+    # Low speed -> cruise disabled -> bias drift accumulates
+    speed_slow = np.full(n, 1.0)
+    R_slow = integrate_mahony(t, gyro, acc, bias=np.zeros(3), kp=0.0, speed=speed_slow)
+    from scipy.spatial.transform import Rotation
+    pitch_slow = Rotation.from_matrix(R_slow[-1]).as_euler("zyx")[1]
+    assert abs(pitch_slow) > 0.3
+    # High speed -> cruise fires -> pitch drift suppressed
+    speed_fast = np.full(n, SPEED_MIN_CRUISE + 2.0)
+    R_fast = integrate_mahony(t, gyro, acc, bias=np.zeros(3), kp=0.0, speed=speed_fast)
+    pitch_fast = Rotation.from_matrix(R_fast[-1]).as_euler("zyx")[1]
+    assert abs(pitch_fast) < 0.05
+
+
+def test_cruise_requires_smooth_motion_not_just_high_speed():
+    """Fast but turning (large gyro magnitude) does not qualify as cruise."""
+    n = 2000
+    t = np.arange(n) / 200.0
+    gyro = np.tile([0.0, 0.05, 0.3], (n, 1))  # 0.3 rad/s yaw = turning
+    acc = np.tile([0, 0, 9.81], (n, 1))
+    speed_fast = np.full(n, 10.0)
+    from core.radar.attitude import integrate_mahony
+    R = integrate_mahony(t, gyro, acc, bias=np.zeros(3), kp=0.0, speed=speed_fast)
+    from scipy.spatial.transform import Rotation
+    body_up = R[-1].T @ np.array([0, 0, 1.0])
+    # cruise suppressed by high gyro -> body_up drifts in xy (gravity drifts from world-z)
+    tilt_angle = np.arccos(body_up[2])
+    assert tilt_angle > 0.3

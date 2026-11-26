@@ -34,7 +34,10 @@ def refine(odom_npz: Path, imu_npz: Path, kp: float, gate: float) -> dict:
     t_move = t_scan[moving[0]] if len(moving) else t_scan[-1]
     still = it < t_move
     bias = gyro[still].mean(0) if still.sum() >= 50 else np.zeros(3)
-    Rs = integrate_mahony(it, gyro, acc, bias=bias, kp=kp, gate=gate)
+    # Doppler speed at each IMU sample (interp from scan speeds)
+    scan_speed = np.linalg.norm(v, axis=1)
+    imu_speed = np.interp(it, t_scan, scan_speed)
+    Rs = integrate_mahony(it, gyro, acc, bias=bias, kp=kp, gate=gate, speed=imu_speed)
     # Fill velocity holes
     for k in range(len(v)):
         if not np.isfinite(v[k]).all():
