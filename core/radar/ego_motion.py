@@ -17,11 +17,14 @@ Source per element (GUIDELINE rule 1: paper, then upstream CAO-RONet @6e02682, e
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 import torch
 import torch.nn.functional as F
 from torch import nn
+
+from core.radar.losses import icp_pose, weighted_kabsch
 
 LEAKY = 0.1  # upstream LEAKY_RATE
 HEAD = (256, 128)  # upstream mp_q / mp_t hidden widths
@@ -33,10 +36,11 @@ class EgoMotionOutputs:
     R: torch.Tensor  # [B, 3, 3] rotation, orthonormal, det +1
     t: torch.Tensor  # [B, 3]
     T: torch.Tensor  # [B, 4, 4] SE(3) homogeneous
-    q: torch.Tensor  # [B, 4] unit quaternion (w, x, y, z)
+    q: torch.Tensor | None  # [B, 4] unit quaternion (w, x, y, z); None for the Kabsch head
     weights: torch.Tensor  # [B, N] Eq. 5, sums to 1 over N
     hidden: torch.Tensor  # [B, gru_hidden] updated GRU state
     sigma: torch.Tensor | None = None  # [B, 6] log-variance (rx, ry, rz, tx, ty, tz) if enabled
+    flow: torch.Tensor | None = None  # [B, N, 3] per-point flow of the Kabsch head
 
 
 def quat_to_matrix(q: torch.Tensor) -> torch.Tensor:
@@ -91,19 +95,52 @@ class EgoMotionDecoder(nn.Module):
         history_len: int = L_SEQ,
         uncertainty: bool = False,
         init_identity: bool = False,
+        rot_scale: float | None = None,
+        trans_scale: float = 1.0,
+        kabsch_head: bool = False,
+        flow_scale: float = 0.5,
+        icp_head: bool = False,
+        icp_iters: int = 10,
     ):
         super().__init__()
+        # icp_head (our choice, replaces Eq. 6's pooled regression): "learned ICP". The network only
+        # predicts the Eq. 5 per-point confidence W; the pose is iterated distance-weighted Kabsch on
+        # nearest-neighbour correspondences with those weights. W starts uniform, so training starts
+        # at plain ICP quality (Phase 2 finding: ICP on the 256-point cache gets loop2 RPE 2.7 m,
+        # every learned pooled/flow head 7-10 m).
+        self.icp_head, self.icp_iters = icp_head, icp_iters
+        # kabsch_head (our choice, replaces Eq. 6's pooled regression): an MLP predicts a per-point
+        # flow from M_hat and (R, t) is the W-weighted Kabsch fit of the source to the flowed
+        # points. A rotation is read from where EVERY point moved; a pooled vector has to learn that
+        # geometry and reach ~0.03 deg accuracy from an O(1) activation (Phase 2 finding: yaw slope
+        # 0.03-0.3 with the pooled head, 0.93 for plain Kabsch on the same 256 points).
+        self.kabsch_head, self.flow_scale = kabsch_head, flow_scale
+        # rot_scale (our choice, off = paper/upstream unit quaternion): the rotation head predicts a
+        # rotation vector in units of rot_scale rad, the translation head in units of trans_scale m.
+        # Per-frame rotations are ~0.003 rad: a unit-quaternion output must be accurate to ~1e-3 on
+        # an O(1) activation scale, so each Adam step jitters it by ~0.1 deg (Phase 2 finding).
+        self.rot_scale, self.trans_scale = rot_scale, trans_scale
         d = feature_dim
         self.feature_dim, self.gru_hidden, self.history_len = d, gru_hidden, history_len
         self.proj_in = nn.Linear(d, gru_hidden)
         self.gru = nn.GRUCell(gru_hidden, gru_hidden)
         self.proj_out = nn.Linear(gru_hidden, d)
         self.weight_head = nn.Conv1d(2 * d, 1, 1)  # Eq. 5
-        self.rot_head = _head(2 * d, 4)  # Eq. 6, quaternion
+        self.rot_head = _head(2 * d, 3 if rot_scale else 4)  # Eq. 6, quaternion (or rotvec)
         self.trans_head = _head(2 * d, 3)  # Eq. 6
         self.uncertainty_head = _head(2 * d, 6) if uncertainty else None
+        if icp_head:  # uniform weights at init = plain ICP
+            nn.init.zeros_(self.weight_head.weight)
+            nn.init.zeros_(self.weight_head.bias)
+        self.flow_head = _head(2 * d, 3) if kabsch_head else None
+        if kabsch_head:  # start at zero flow = identity pose
+            nn.init.zeros_(self.flow_head[-1].weight)
+            nn.init.zeros_(self.flow_head[-1].bias)
         if init_identity:  # our choice: start at the identity pose (q = (1,0,0,0), t = 0)
-            for h, b in ((self.rot_head, (1.0, 0.0, 0.0, 0.0)), (self.trans_head, (0.0,) * 3)):
+            for h, b in (
+                (self.rot_head, (0.0,) * 3 if rot_scale else (1.0, 0.0, 0.0, 0.0)),
+                (self.trans_head, (0.0,) * 3),
+            ):
                 nn.init.zeros_(h[-1].weight)
                 with torch.no_grad():
                     h[-1].bias.copy_(torch.tensor(b))
@@ -112,7 +149,14 @@ class EgoMotionDecoder(nn.Module):
         return torch.zeros(batch_size, self.gru_hidden, device=device)
 
     def forward(
-        self, f_src: torch.Tensor, motion: torch.Tensor, hidden: torch.Tensor | None = None
+        self,
+        f_src: torch.Tensor,
+        motion: torch.Tensor,
+        hidden: torch.Tensor | None = None,
+        xyz: torch.Tensor | None = None,
+        xyz_tgt: torch.Tensor | None = None,
+        valid_src: torch.Tensor | None = None,
+        valid_tgt: torch.Tensor | None = None,
     ) -> EgoMotionOutputs:
         if f_src.shape != motion.shape or f_src.shape[-1] != self.feature_dim:
             raise ValueError(f"f_src {tuple(f_src.shape)} / motion {tuple(motion.shape)} vs D")
@@ -125,10 +169,30 @@ class EgoMotionDecoder(nn.Module):
         m_hat = torch.cat([motion, g.unsqueeze(1).expand(-1, n, -1)], dim=-1)  # [B, N, 2D]
         logits = self.weight_head(torch.cat([f_src, motion], -1).transpose(1, 2)).squeeze(1)
         w = torch.softmax(logits, dim=-1)  # Eq. 5, [B, N]
+        if self.icp_head:
+            if xyz is None or xyz_tgt is None:
+                raise ValueError("icp_head needs xyz (source) and xyz_tgt")
+            ones = torch.ones(b, n, dtype=torch.bool, device=motion.device)
+            R, t = icp_pose(
+                xyz, xyz_tgt, ones if valid_src is None else valid_src,
+                ones if valid_tgt is None else valid_tgt, w * n, self.icp_iters,
+            )  # fmt: skip
+            return EgoMotionOutputs(R, t, se3(R, t), None, w, hidden, None, None)
+        if self.kabsch_head:
+            if xyz is None:
+                raise ValueError("kabsch_head needs the source xyz [B, N, 3]")
+            flow = self.flow_head(m_hat) * self.flow_scale  # [B, N, 3] metres
+            R, t = weighted_kabsch(xyz, xyz + flow, w)
+            return EgoMotionOutputs(R, t, se3(R, t), None, w, hidden, None, flow)
         agg = (w.unsqueeze(-1) * m_hat).sum(dim=1)  # [B, 2D]
         q = self.rot_head(agg)
-        q = q / (torch.sqrt((q * q).sum(-1, keepdim=True) + 1e-10) + 1e-10)  # upstream
+        if self.rot_scale:  # rotation vector -> unit quaternion (exact exp map, safe at 0)
+            half = q * (0.5 * self.rot_scale)
+            th = half.norm(dim=-1, keepdim=True)
+            q = torch.cat([torch.cos(th), half * torch.sinc(th / math.pi)], -1)
+        else:
+            q = q / (torch.sqrt((q * q).sum(-1, keepdim=True) + 1e-10) + 1e-10)  # upstream
         R = quat_to_matrix(q)
-        t = self.trans_head(agg)
+        t = self.trans_head(agg) * self.trans_scale
         sigma = self.uncertainty_head(agg) if self.uncertainty_head is not None else None
         return EgoMotionOutputs(R, t, se3(R, t), q, w, hidden, sigma)

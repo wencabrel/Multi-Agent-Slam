@@ -190,21 +190,34 @@ class EncoderOutputs:
     motion: torch.Tensor  # [B, N, D]
 
 
+POS_SCALE = 50.0  # m; absolute-position channels are x / POS_SCALE (= the L_co r_max)
+
+
 class ClusterAwareEncoder(nn.Module):
-    def __init__(self, in_dim: int = 5, feature_dim: int = 256, n_patch: int = COST_K):
+    def __init__(
+        self, in_dim: int = 5, feature_dim: int = 256, n_patch: int = COST_K, pos_feat: bool = False
+    ):
         super().__init__()
         if in_dim != 5:
             raise ValueError("points are (x, y, z, rrv, rcs): in_dim must be 5")
-        self.point_feat = MultiScalePointFeature(in_feat=2)  # f = (RRV, RCS), paper §III-A
+        # pos_feat (our choice, off = paper §III-A f = (RRV, RCS)): append absolute position to f.
+        # Phase 2 finding: with relative-only features the pooled pose head cannot recover rotation
+        # (displacement = omega x position, the position is never seen): yaw slope 0.06.
+        self.pos_feat = pos_feat
+        self.point_feat = MultiScalePointFeature(in_feat=5 if pos_feat else 2)
         if self.point_feat.out_dim != feature_dim:
             raise ValueError(f"feature_dim must be {self.point_feat.out_dim} (4 scales x 64)")
         self.cluster_gen = ClusterFeatureGenerator(feature_dim)
         self.cost = CostVolume(feature_dim, n_patch)
 
+    def _f(self, points: torch.Tensor) -> torch.Tensor:
+        f = points[..., 3:5]
+        return torch.cat([f, points[..., :3] / POS_SCALE], -1) if self.pos_feat else f
+
     def forward(self, src, tgt) -> EncoderOutputs:
         xs, xt = src.points[..., :3], tgt.points[..., :3]
-        fs = self.point_feat(xs, src.points[..., 3:5])
-        ft = self.point_feat(xt, tgt.points[..., 3:5])
+        fs = self.point_feat(xs, self._f(src.points))
+        ft = self.point_feat(xt, self._f(tgt.points))
         l_max = int(max(src.n_clusters.max(), tgt.n_clusters.max()))
         hs, fcs, xcs, ms = self.cluster_gen(fs, xs, src.cluster_ids, l_max)
         ht, fct, xct, mt = self.cluster_gen(ft, xt, tgt.cluster_ids, l_max)

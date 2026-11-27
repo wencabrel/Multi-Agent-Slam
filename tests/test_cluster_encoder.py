@@ -143,3 +143,22 @@ def test_memory_paper_batch_on_gpu():
     o = e(mv(s), mv(t))
     o.motion.sum().backward()
     assert torch.cuda.max_memory_allocated() < 8 * 2**30
+
+
+def test_pos_feat_adds_absolute_position_to_point_features_only():
+    """Per-point features f are shift-invariant by default (relative offsets + RRV/RCS); pos_feat
+    (our option) appends x / 50 m. (The motion feature is position-dependent either way: Eq. 3's
+    cluster feature carries the absolute cluster centroid.)"""
+    torch.manual_seed(7)
+    plain, posf = ClusterAwareEncoder().eval(), ClusterAwareEncoder(pos_feat=True).eval()
+    src, tgt = _frame(1, 64, [3], 0), _frame(1, 64, [3], 1)
+    shifted_s, shifted_t = _frame(1, 64, [3], 0), _frame(1, 64, [3], 1)
+    for fr in (shifted_s, shifted_t):
+        fr.points[..., :3] += torch.tensor([30.0, -10.0, 0.0])
+    with torch.no_grad():
+        a, b = plain(src, tgt), plain(shifted_s, shifted_t)
+        c, d = posf(src, tgt), posf(shifted_s, shifted_t)
+    assert torch.allclose(a.f_src, b.f_src, atol=1e-5)
+    assert not torch.allclose(c.f_src, d.f_src, atol=1e-3)
+    assert not torch.allclose(a.motion, b.motion, atol=1e-3)  # via Eq. 3 cluster centroids
+    assert c.motion.shape == a.motion.shape == (1, 64, 256)

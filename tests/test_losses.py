@@ -272,3 +272,30 @@ def test_nan_crashes_loudly(tmp_path, monkeypatch):
     with pytest.raises(FloatingPointError):
         L.compute_losses(_inputs(p, p.clone(), c, c))
     assert list(tmp_path.iterdir())
+
+
+def test_iterated_teacher_converges_further_than_single_step():
+    """Rotation about a point far from the origin + 2 m shift: one Kabsch step on nearest-neighbour
+    correspondences is partial; iterating approaches the true transform (ICP)."""
+    p, _ = _cloud(b=1, n=300, seed=12)
+    v = torch.ones(1, 300, dtype=torch.bool)
+    R_true, t_true = _rz(math.radians(6)).unsqueeze(0), torch.tensor([[2.0, -1.0, 0.0]])
+    q = L.warp(p, R_true, t_true)
+    R0, t0 = torch.eye(3).unsqueeze(0), torch.zeros(1, 3)
+
+    def err(it):
+        R1, t1 = L.teacher(L.warp(p, R0, t0), q, v, v, R0, t0, iters=it)
+        return float((t1 - t_true).norm()) + float((R1 - R_true).abs().sum())
+
+    assert err(1) > err(10) and err(10) < 0.3 * err(1)
+    assert L.teacher(p, q, v, v, R0, t0, iters=1)[1].shape == (1, 3)
+
+
+def test_rot_weight_scales_only_the_rotation_term_of_ltg():
+    inp = _misaligned(_rz(math.radians(1.5)).unsqueeze(0), torch.tensor([[0.6, -0.4, 0.0]]))
+    a = L.compute_losses(inp, hp=L.LossHyperparams(rot_weight=1.0))
+    b = L.compute_losses(inp, hp=L.LossHyperparams(rot_weight=57.2958))
+    assert a.tg_mask.all() and b.tg_mask.all() and b.tg > a.tg
+    # tg = rot_weight * rot + trans, linear in the weight
+    c = L.compute_losses(inp, hp=L.LossHyperparams(rot_weight=2 * 57.2958))
+    assert torch.isclose((c.tg - b.tg), (b.tg - a.tg) * 57.2958 / 56.2958, rtol=1e-3)

@@ -58,6 +58,11 @@ class LossHyperparams:
     eps_R: float = 0.05  # Eq. 19 dead zone (rad)
     eps_t: float = 0.3  # Eq. 19 dead zone (m)
     lambda_cm: float = 0.1  # Eq. 19 weight (paper: "gradual decay", schedule in the trainer)
+    teacher_iters: int = 1  # Eq. 13 Kabsch steps (paper: not given; 1 = literal single step)
+    # Eq. 15 weight of the rotation L1 (Euler, radians) against the translation L1 (m). The paper
+    # gives no units: 1 = radians; 57.2958 = degrees (1 deg ~ 1 m scale; Phase 2 finding: at 1 the
+    # rotation is ~1 % of the label signal and yaw is never learned).
+    rot_weight: float = 1.0
 
     @property
     def rho_radius(self) -> float:
@@ -245,20 +250,48 @@ def cs_divergence(a, b, va, vb, sigma: torch.Tensor) -> torch.Tensor:
     return g.clamp_min(0)
 
 
-def teacher(p_hat, p_tgt, v_src, v_tgt, R, t):
-    """Eqs. 12-13: one distance-weighted Kabsch step on nearest neighbours. -> (R_tg, t_tg)."""
+def icp_pose(p_src, p_tgt, v_src, v_tgt, w_learn=None, iters: int = 10, R=None, t=None):
+    """Iterated distance-weighted Kabsch on nearest-neighbour correspondences (Eqs. 12-13 repeated).
+    p_src [B,N,3] is the UNWARPED source; (R, t) the starting pose (identity if None). w_learn
+    [B,N] optional learned per-point weights: if given, the LAST iteration is differentiable w.r.t.
+    it (earlier iterations are detached, a one-step unrolled approximation). -> (R, t)."""
+    from contextlib import nullcontext
+
+    b = p_src.shape[0]
+    R = torch.eye(3, device=p_src.device).expand(b, 3, 3).clone() if R is None else R
+    t = torch.zeros(b, 3, device=p_src.device) if t is None else t
+    p = warp(p_src, R, t)
+    for it in range(iters):
+        grad = w_learn is not None and it == iters - 1
+        with nullcontext() if grad else torch.no_grad():
+            d, j = nn_dist(p.detach(), p_tgt, v_tgt)
+            d = d.masked_fill(~v_src, 0.0)
+            dmax = d.max(-1, keepdim=True).values.clamp_min(1e-6)
+            w = (dmax - d) / dmax * v_src.float()  # Eq. 12
+            if w_learn is not None:
+                w = w * w_learn
+            nn_pts = p_tgt.gather(1, j.unsqueeze(-1).expand(-1, -1, 3))
+            dR, dt = weighted_kabsch(p, nn_pts, w)  # Eq. 13
+            R, t = dR @ R, (dR @ t.unsqueeze(-1)).squeeze(-1) + dt
+            p = warp(p, dR, dt)
+    return R, t
+
+
+def teacher(p_hat, p_tgt, v_src, v_tgt, R, t, iters: int = 1):
+    """Eqs. 12-13, T_tg = dT * T, starting from the predicted pose. The paper gives no iteration
+    count ("a single step" is our reading); iters > 1 re-associates and repeats (ICP style), which
+    moves the soft label from one partial step to the converged alignment (Phase 2 finding: a
+    one-step label leaves the network at 30% of the true yaw rate, 18% over speed).
+    p_hat is the source already warped by (R, t)."""
     with torch.no_grad():
-        d, j = nn_dist(p_hat, p_tgt, v_tgt)
-        d = d.masked_fill(~v_src, 0.0)
-        dmax = d.max(-1, keepdim=True).values.clamp_min(1e-6)
-        w = (dmax - d) / dmax * v_src.float()  # Eq. 12
-        nn_pts = p_tgt.gather(1, j.unsqueeze(-1).expand(-1, -1, 3))
-        dR, dt = weighted_kabsch(p_hat, nn_pts, w)  # Eq. 13
-        return dR @ R, (dR @ t.unsqueeze(-1)).squeeze(-1) + dt  # T_tg = dT * T
+        dR, dt = icp_pose(p_hat, p_tgt, v_src, v_tgt, None, iters)
+        return dR @ R, (dR @ t.unsqueeze(-1)).squeeze(-1) + dt
 
 
 def l_tg_ga(inp: LossInputs, p_hat, v_src, v_tgt, hp: LossHyperparams):
-    R_tg, t_tg = teacher(p_hat.detach(), inp.p_tgt, v_src, v_tgt, inp.R.detach(), inp.t.detach())
+    R_tg, t_tg = teacher(
+        p_hat.detach(), inp.p_tgt, v_src, v_tgt, inp.R.detach(), inp.t.detach(), hp.teacher_iters
+    )
     sigma = (
         torch.full((p_hat.shape[0],), hp.sigma, device=p_hat.device)
         if hp.sigma is not None
@@ -269,7 +302,7 @@ def l_tg_ga(inp: LossInputs, p_hat, v_src, v_tgt, hp: LossHyperparams):
         g_tg = cs_divergence(warp(inp.p_src, R_tg, t_tg), inp.p_tgt, v_src, v_tgt, sigma)
         M = g_pred.detach() > g_tg  # Eq. 14
     rot = (matrix_to_euler_zyx(inp.R) - matrix_to_euler_zyx(R_tg)).abs().sum(-1)
-    tg = M.float() * (rot + (inp.t - t_tg).abs().sum(-1))  # Eq. 15
+    tg = M.float() * (hp.rot_weight * rot + (inp.t - t_tg).abs().sum(-1))  # Eq. 15
     ga = (~M).float() * g_pred
     return tg, ga, M, dict(g_pred=g_pred.detach(), g_tg=g_tg, sigma=sigma)
 

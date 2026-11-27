@@ -132,3 +132,95 @@ def test_end_to_end_with_encoder():
         o = dec(e.f_src, e.motion)
     assert_se3(o.T)
     assert o.weights.shape == (2, 128)
+
+
+def test_scaled_rotvec_parameterisation_is_exact_and_starts_at_identity():
+    from scipy.spatial.transform import Rotation
+
+    torch.manual_seed(5)
+    dec = EgoMotionDecoder(feature_dim=64, rot_scale=0.01, trans_scale=0.5, init_identity=True)
+    f, m = _inputs(3, 40, 64, seed=8)
+    o = dec(f, m)
+    assert torch.allclose(o.R, torch.eye(3).expand(3, 3, 3), atol=1e-6) and (o.t == 0).all()
+    assert_se3(o.T)
+    # head output of 1.0 means a rotation of rot_scale rad about that axis; t in units of trans_scale
+    with torch.no_grad():
+        dec.rot_head[-1].bias.copy_(torch.tensor([0.0, 0.0, 1.0]))
+        dec.trans_head[-1].bias.copy_(torch.tensor([1.0, 0.0, -2.0]))
+    o = dec(f, m)
+    want = Rotation.from_rotvec([0, 0, 0.01]).as_matrix()
+    assert torch.allclose(o.R[0], torch.tensor(want, dtype=torch.float32), atol=1e-7)
+    assert torch.allclose(o.t[0], torch.tensor([0.5, 0.0, -1.0]), atol=1e-6)
+    assert_se3(o.T)
+
+
+class _FixedFlow(torch.nn.Module):
+    """Stand-in flow head returning the exact rigid flow of a known (R, t)."""
+
+    def __init__(self, xyz, R, t):
+        super().__init__()
+        self.flow = (xyz @ R.transpose(-1, -2) + t.unsqueeze(1)) - xyz
+
+    def forward(self, x):
+        return self.flow
+
+
+def test_kabsch_head_recovers_rigid_motion_from_exact_flow():
+    torch.manual_seed(9)
+    dec = EgoMotionDecoder(feature_dim=64, kabsch_head=True, flow_scale=1.0)
+    f, m = _inputs(2, 80, 64, seed=10)
+    xyz = torch.randn(2, 80, 3) * 20
+    R = quat_to_matrix(torch.tensor([[0.99, 0.01, -0.02, 0.05], [1.0, 0.0, 0.0, 0.003]]))
+    t = torch.tensor([[0.4, 0.01, 0.0], [-0.3, 0.0, 0.02]])
+    dec.flow_head = _FixedFlow(xyz, R, t)
+    o = dec(f, m, None, xyz)
+    assert torch.allclose(o.R, R, atol=1e-5) and torch.allclose(o.t, t, atol=1e-4)
+    assert_se3(o.T) and o.q is None and o.flow.shape == (2, 80, 3)
+
+
+def test_kabsch_head_identity_at_init_needs_xyz_and_has_finite_gradients():
+    torch.manual_seed(11)
+    dec = EgoMotionDecoder(feature_dim=64, kabsch_head=True)
+    f, m = _inputs(2, 60, 64, seed=12)
+    xyz = torch.randn(2, 60, 3) * 15
+    xyz[..., 2] *= 0.05  # near-planar cloud: the hard case for SVD gradients
+    o = dec(f, m, None, xyz)
+    assert torch.allclose(o.R, torch.eye(3).expand(2, 3, 3), atol=1e-5) and o.t.abs().max() < 1e-5
+    with pytest.raises(ValueError):
+        dec(f, m)
+    with torch.no_grad():  # move away from the zero init so every parameter matters
+        for p in dec.flow_head.parameters():
+            p.add_(0.02 * torch.randn_like(p))
+    o = dec(f, m, dec.reset_hidden(2), xyz)
+    (o.t.norm() + (o.R - torch.eye(3)).abs().sum()).backward()
+    for name, p in dec.named_parameters():
+        if name.startswith(("flow_head", "weight_head", "proj_out", "gru", "proj_in")):
+            assert p.grad is not None and torch.isfinite(p.grad).all(), name
+
+
+def test_icp_head_starts_as_plain_icp_and_learns_through_weights():
+    from core.radar import losses as L
+
+    torch.manual_seed(13)
+    dec = EgoMotionDecoder(feature_dim=64, icp_head=True, icp_iters=15)
+    f, m = _inputs(2, 150, 64, seed=14)
+    g = torch.Generator().manual_seed(15)
+    src = torch.rand(2, 150, 3, generator=g) * 40 - 20
+    R = quat_to_matrix(torch.tensor([[0.9997, 0.0, 0.0, 0.0262], [1.0, 0.0, 0.0, -0.01]]))
+    t = torch.tensor([[0.6, -0.1, 0.0], [0.4, 0.05, 0.0]])
+    tgt = L.warp(src, R, t)
+    v = torch.ones(2, 150, dtype=torch.bool)
+    o = dec(f, m, None, src, tgt, v, v)
+    assert torch.allclose(o.weights, torch.full((2, 150), 1 / 150), atol=1e-6)  # uniform at init
+    assert torch.allclose(o.R, R, atol=2e-3) and torch.allclose(o.t, t, atol=2e-2)
+    ref = L.teacher(src, tgt, v, v, torch.eye(3).expand(2, 3, 3), torch.zeros(2, 3), 15)
+    assert torch.allclose(o.R, ref[0], atol=1e-5) and torch.allclose(o.t, ref[1], atol=1e-5)
+    assert_se3(o.T)
+    with torch.no_grad():  # non-uniform weights: gradient must reach the weight head
+        dec.weight_head.weight.add_(0.05 * torch.randn_like(dec.weight_head.weight))
+    o = dec(f, m, None, src, tgt + 0.3 * torch.randn_like(tgt), v, v)
+    o.t.norm().backward()
+    g = dec.weight_head.weight.grad
+    assert g is not None and torch.isfinite(g).all() and g.abs().sum() > 0
+    with pytest.raises(ValueError):
+        dec(f, m)
