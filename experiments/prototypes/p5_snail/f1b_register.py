@@ -139,12 +139,43 @@ def score_matrix_ncc(Qxy: list, Dxy: list, chunk: int = 24):
     return dist, brot, bsh
 
 
+def crop_shift(Q: list, D: list, r: float, brot: np.ndarray, chunk: int = 24) -> np.ndarray:
+    """Shift of every pair at its full-map rotation brot, from the points within r m of each submap
+    origin. Rotation stays full-map: a 25 m patch has too little lever arm (R->D rotation error
+    1.7 -> 8.3 deg when the crop also picks the rotation). Raster over +-r only (~4x cheaper)."""
+    global HALF, NG, PAD
+    keep = lambda x: x[np.hypot(x[:, 0], x[:, 1]) <= r]  # noqa: E731
+    saved = HALF, NG, PAD
+    HALF = float(r)
+    NG = int(2 * HALF / CELL)
+    PAD = 1 << int(np.ceil(np.log2(NG + MAXSHIFT)))
+    try:
+        Df = torch.fft.rfft2(torch.tensor(np.stack([raster(keep(x)) for x in D]), device=DEV))
+        mask = shift_mask()
+        ridx = torch.tensor(np.rint(brot * NROT / 360.0).astype(np.int64) % NROT, device=DEV)
+        bsh = np.zeros((len(Q), len(D), 2), np.int16)
+        for i, q in enumerate(Q):
+            Qf = torch.fft.rfft2(torch.tensor(rotations(keep(q)), device=DEV))
+            for a in range(0, len(D), chunk):
+                n = min(chunk, len(D) - a)
+                qf = Qf[ridx[i, a : a + n]]  # [n, P, P/2+1]: each pair at its own rotation
+                c = torch.fft.irfft2(qf.conj() * Df[a : a + n], s=(PAD, PAD))
+                s = c.masked_fill(~mask, -1.0).flatten(1).argmax(dim=1)
+                sx, sy = (s // PAD).cpu().numpy(), (s % PAD).cpu().numpy()
+                bsh[i, a : a + n, 0] = np.where(sx > PAD // 2, sx - PAD, sx)
+                bsh[i, a : a + n, 1] = np.where(sy > PAD // 2, sy - PAD, sy)
+        return bsh
+    finally:
+        HALF, NG, PAD = saved
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--repo", type=Path, required=True)
     ap.add_argument("--variant", required=True)
     ap.add_argument("--pairs", nargs="+", required=True)
     ap.add_argument("--score", choices=("cosine", "ncc"), default="cosine")
+    ap.add_argument("--pose-crop", type=float, default=None, help="also write regpose_crop<R>: shift from points within R m")
     a = ap.parse_args()
     ds = _suite()
     root = a.repo.resolve() / "outputs/p5_snail/variants"
@@ -160,6 +191,15 @@ def main() -> None:
         D = [s["xyz"][:, :2].astype(float) for s in ds.load(src / dn / "submaps.npz")]
         fn, tag = (score_matrix, "REG") if a.score == "cosine" else (score_matrix_ncc, "REGZ")
         dist, brot, bsh = fn(Q, D)
+        if a.pose_crop:
+            # The far ends of a +-100 m submap carry its odometry drift and pull the peak ~12 m off
+            # the truth (S->D misses: 6% of true-pair shifts within 5 m of GT, 83% from the central
+            # 25 m). Written beside the full-map pose, not over it: F15's verification needs the
+            # full-map shifts (0.957 -> 0.877 on S->D with cropped ones); F16 localisation uses these.
+            np.savez_compressed(
+                dst / f"regpose_crop{int(a.pose_crop)}_{qn}__{dn}.npz",
+                rot_deg=brot, shift_cells=crop_shift(Q, D, a.pose_crop, brot),
+            )
         out = {
             tag: dist,
             f"{tag}_plus_seq": np.minimum(ds.seq_filter(dist, +1), ds.seq_filter(dist, -1)),
