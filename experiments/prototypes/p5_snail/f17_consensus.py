@@ -12,7 +12,13 @@ F17 changes two things in the F16 recipe:
   - iterative reweighted median (keep candidates within CLUSTER_R m of the current median,
     recompute, 3 iterations), rejecting the outlier cluster at the slid location;
   - adaptive snap: if the cluster centre is >DRIFT_THRESH m from F15's pick, snap GLOBALLY
-    (nearest DB keyframe anywhere), else keep F16's local snap within +-30 of F15's pick.
+    (nearest DB keyframe anywhere), else keep F16's local snap within +-30 of F15's pick;
+  - edge rule: the first and last p queries have a one-sided window, and there F17 moved correct
+    F15 picks 10-110 m (SNAIL start queries q=1-8, F15 error 0-2 m). They keep F15's pick. The
+    threshold is the window half-width, not a tuned number. Pooled over 12 pairs this keeps every
+    opposite-direction hit and recovers F17's same-direction losses on SNAIL.
+  Still open: l2->l1 same-direction, 6 of 191 mid-sequence queries (q=290-305) move one keyframe
+  (F15 error 2-7 m -> F17 12-14 m); F16 has the same loss.
 
 Measured against committed F16 (fa7e92f):
   pair       F16     F17   fixed  broken
@@ -57,6 +63,9 @@ def robust_pick(top, rot_deg, shift, oq, od, p=P_DEFAULT, cluster_r=CLUSTER_R, d
     head = od["yaw"][top] + np.radians(rot_deg[k, top])
     out = np.empty(nq, int)
     for q in range(nq):
+        if q < p or q >= nq - p:  # one-sided window at the sequence ends: keep F15's pick
+            out[q] = top[q]
+            continue
         ks = np.arange(max(0, q - p), min(nq, q + p + 1))
         d = oq["xy"][q] - oq["xy"][ks]
         c, s = np.cos(oq["yaw"][ks]), np.sin(oq["yaw"][ks])
