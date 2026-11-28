@@ -29,6 +29,7 @@ $P/f2_verify.py --repo . --variant "$V" --calibrated --step 30 --w 3 --symmetric
 $P/f2_verify.py --repo . --variant "$V" --calibrated --step 20 --w 4 --pool 10 --wide --local --pairs $PS $PN > /dev/null
 $P/f16_consensus.py --repo . --variant "$V" --crop 25 --pairs $PS $PN > /dev/null
 $P/f17_consensus.py --repo . --variant "$V" --crop 25 --pairs $PS $PN > /dev/null
+$P/f18_consensus.py --repo . --variant "$V" --crop 25 --pairs $PS $PN > /dev/null
 log "$V: RESULT"
-for t in f11 f15 f16 f17; do $G/evaluate_suite.py --repo . --variant "${V}_$t" --pairs $PS $PN 2>&1 | grep -v -i warn | cut -c1-200; done
+for t in f11 f15 f16 f17 f18; do $G/evaluate_suite.py --repo . --variant "${V}_$t" --pairs $PS $PN 2>&1 | grep -v -i warn | cut -c1-200; done
 log "ALL-DONE"
