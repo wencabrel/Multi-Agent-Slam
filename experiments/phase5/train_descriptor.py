@@ -9,9 +9,10 @@ Pipeline:
      F_c in R^256 and centroids (own-frame) on disk under scratchpad/features_<traj>.npz.
   3. Build a per-keyframe cluster list with .centroid for cycle_mining, mine (anchor, positive)
      cycle pairs at delta in {3, 5} keyframes, cache to scratchpad/pairs_<traj>.npz.
-  4. Triplet training: ClusterDescriptor (head) + NetVLADPool (global).  Head is trained on cluster
-     triplets (R^128), the pool is trained on scan triplets (R^512) from the same anchor / positive
-     keyframes.  Hard negatives re-mined each epoch.  Adam lr 1e-4, decay 0.95, batch 32, 30 epochs.
+  4. Triplet training of the ClusterDescriptor head ONLY, on cluster triplets (R^128).  The NetVLADPool is
+     instantiated and saved but receives no gradient here (the loss never calls it); it is trained in
+     experiments/phase5/train_scan_descriptor.py.  Hard negatives re-mined each epoch.  Adam lr 1e-4,
+     decay 0.95, batch 32, 30 epochs.
   5. After each epoch, val Recall@1 on loop2 self-pairs (band |i - j| > 1000 frames, R^128 cosine).
   6. Save outputs/phase5/descriptor/last.pt and per-epoch train.jsonl.
 
