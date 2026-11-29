@@ -13,7 +13,6 @@ import torch
 
 from core.descriptors.cycle_mining import (
     CyclePair,
-    TripletSet,
     add_hard_negatives,
     mine_cycle_pairs,
 )
@@ -47,35 +46,25 @@ def _world_cluster_in_frame(c_world: np.ndarray, pose_kf: np.ndarray) -> _Cluste
     return _Cluster(inv[:3, :3] @ c_world + inv[:3, 3])
 
 
-def _points_in_frame(pts_world: np.ndarray, pose_kf: np.ndarray) -> np.ndarray:
-    inv = np.linalg.inv(pose_kf)
-    return pts_world @ inv[:3, :3].T + inv[:3, 3]
-
-
 # ---------------------------------------------------------------------------- data
-def _toy_session(n_kf: int = 6, step_m: float = 10.0, seed: int = 0):
+def _toy_session(n_kf: int = 6, step_m: float = 10.0):
     """Straight-line session, n_kf keyframes, step_m apart in +x, identity rotation.
 
     World clusters: two static anchors at (50, 5, 0) and (50, -5, 0).  Returns keyframe
-    poses, per-keyframe clusters (in each keyframe's frame), and per-keyframe accumulated
-    points (small clouds around the two cluster world positions, perturbed per keyframe).
+    poses and per-keyframe clusters (in each keyframe's frame).
     """
-    rng = np.random.default_rng(seed)
     poses = np.stack([_se3(x=i * step_m) for i in range(n_kf)])
     world_centroids = np.array([[50.0, 5.0, 0.0], [50.0, -5.0, 0.0]])
     clusters_by_kf: list[list[_Cluster]] = [
         [_world_cluster_in_frame(c, poses[i]) for c in world_centroids] for i in range(n_kf)
     ]
-    # Accumulated points around each world centroid, 50 pts each, small noise.
-    points_world = np.concatenate([c + rng.normal(0, 0.3, (50, 3)) for c in world_centroids])
-    points_by_kf = [_points_in_frame(points_world, poses[i]) for i in range(n_kf)]
-    return poses, clusters_by_kf, points_by_kf
+    return poses, clusters_by_kf
 
 
 # ---------------------------------------------------------------------------- 1. exact chain
 def test_mining_keeps_all_pairs_on_an_exact_chain():
-    poses, clusters, points = _toy_session()
-    pairs = mine_cycle_pairs(clusters, points, poses, deltas=(3,))
+    poses, clusters = _toy_session()
+    pairs = mine_cycle_pairs(clusters, poses, deltas=(3,))
     # 6 keyframes, delta = 3: anchors 0, 1, 2 -> 3 anchor keyframes, 2 clusters each = 6 pairs
     assert len(pairs) == 6, [(p.anchor_kf, p.anchor, p.positive) for p in pairs]
     for p in pairs:
@@ -88,25 +77,29 @@ def test_mining_keeps_all_pairs_on_an_exact_chain():
 
 # ---------------------------------------------------------------------------- 2. centroid gate
 def test_centroid_tol_rejects_moved_clusters():
-    poses, clusters, points = _toy_session()
+    poses, clusters = _toy_session()
     # Shift one of t+delta's clusters by 1.5 m in that keyframe's frame, in the direction
     # away from the anchor so the match is unambiguous.
     kf_t_plus = 3
     clusters[kf_t_plus][0] = _Cluster(clusters[kf_t_plus][0].centroid + np.array([1.5, 0, 0]))
-    pairs = mine_cycle_pairs(clusters, points, poses, deltas=(3,))
+    pairs = mine_cycle_pairs(clusters, poses, deltas=(3,))
     # anchor keyframe 0: cluster 0 is dropped (distance > 1 m), cluster 1 survives
     anchors_0 = {p.anchor for p in pairs if p.anchor_kf == 0}
     assert anchors_0 == {1}
 
 
-# ---------------------------------------------------------------------------- 3. residual gate
-def test_residual_tol_rejects_corrupted_chain():
-    poses, clusters, points = _toy_session()
-    # Corrupt the chain by 0.7 m at one hop: break pose[3] in +y, so T_chain(0 -> 3) and
-    # T_reg(0 -> 3) (which realigns to the geometry) will disagree by about 0.7 m.
-    poses[3, :3, 3] += np.array([0.0, 0.7, 0.0])
-    pairs = mine_cycle_pairs(clusters, points, poses, deltas=(3,))
-    # anchor keyframe 0 -> keyframe 3: whole pair (both clusters) dropped by the residual gate
+# ---------------------------------------------------------------------------- 3. chain corruption
+def test_corrupted_chain_relocates_match():
+    """Shift pose[3] by 2 m in +y: the anchor centroids projected into kf 3 shift 2 m in -y,
+    so cluster-0 lands near cluster-1 (and vice versa) -- the match the centroid gate accepts is
+    the swapped one, or neither (if ambiguous).  The point: a bad chain changes which match we
+    get; the residual gate is gone (ADR 0015) and this is accepted scope."""
+    poses, clusters = _toy_session()
+    poses[3, :3, 3] += np.array([0.0, 2.0, 0.0])
+    pairs = mine_cycle_pairs(clusters, poses, deltas=(3,))
+    # kf 0 -> kf 3: original cluster 0 was at y=+5 in kf 3's frame; with chain shift it is
+    # projected to y=+3 (no match within 1 m of either real cluster at y=+-5), so dropped.
+    # Same for cluster 1 (y=-5 -> y=-7). The anchor pair (0, 3) is empty.
     assert not any(p.anchor_kf == 0 and p.positive_kf == 3 for p in pairs)
 
 
