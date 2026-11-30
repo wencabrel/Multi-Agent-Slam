@@ -35,6 +35,7 @@ def main() -> None:
     ap.add_argument("--cache", type=Path, required=True)
     ap.add_argument("--pair", type=int, required=True)
     ap.add_argument("--k", type=int, default=100)
+    ap.add_argument("--cap", type=int, default=0, help="centroids kept per keyframe (0 = all); a random subset of 7*cap of the W7 window (the cache does not hold the per-cluster persistence)")
     a = ap.parse_args()
     repo = a.repo.resolve()
     A, B = cv.PAIRS[a.pair]
@@ -51,12 +52,18 @@ def main() -> None:
     cls = np.where(rel < 45, "same", np.where(rel > 135, "opp", "other"))
     rev = dd.min(1) <= 10.0
     n = len(D)
+    rng = np.random.default_rng(0)
+
+    def win(c, o, i):
+        x = c[o[i] : o[i + 1]]
+        return x if not a.cap or len(x) <= 7 * a.cap else x[rng.choice(len(x), 7 * a.cap, replace=False)]
+
     score, err, top1 = np.zeros(n), np.zeros(n), np.zeros(n)
     for q in range(n):
         cand = np.argsort(D[q])[: a.k]
         best = (-1.0, 0, None)
         for k in cand:
-            s, T = verify_bev(ca[oa[q] : oa[q + 1]], cb[ob[k] : ob[k + 1]])
+            s, T = verify_bev(win(ca, oa, q), win(cb, ob, k))
             if s > best[0]:
                 best = (s, k, T)
         s, k, T = best
@@ -64,7 +71,7 @@ def main() -> None:
         score[q], err[q] = s, np.linalg.norm(est - (ga["xy"][q] + R2(ga["yaw"][q]) @ Et))
         top1[q] = np.linalg.norm(gb["xy"][cand[0]] - ga["xy"][q])
     ok = err <= 10
-    out = {"pair": f"{A[4:9]}->{B[4:9]}", "k": a.k}
+    out = {"pair": f"{A[4:9]}->{B[4:9]}", "k": a.k, "cap_per_keyframe": a.cap, "bytes_per_keyframe_fp16_xy_plus_ring": (a.cap or 634) * 4 + 360}
     for c in ("same", "opp"):
         sel = rev & (cls == c)
         if sel.any():

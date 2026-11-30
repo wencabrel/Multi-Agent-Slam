@@ -57,7 +57,7 @@ def build_centered(repo, rfe, enc, heads, dev, s):
     bounds = np.r_[tp[kf], tp[-1] + 1e-3]
     lo, hi = np.searchsorted(t2, bounds[:-1]), np.searchsorted(t2, bounds[1:])
     uniq = [np.unique(d["cluster_ids"][k][~d["is_dup"][k]]) for k in range(len(t2))]
-    out = {"cent": [], "desc": {k: [] for k in heads}, "R": z["R"][kf], "p": z["p"][kf]}
+    out = {"cent": [], "pers": [], "nmem": [], "desc": {k: [] for k in heads}, "R": z["R"][kf], "p": z["p"][kf]}
     half = K // 2
     for i in range(n):
         Ra, pa = z["R"][kf[i]], z["p"][kf[i]]
@@ -86,6 +86,8 @@ def build_centered(repo, rfe, enc, heads, dev, s):
             cl = []
         allg = np.concatenate(gidx)
         out["cent"].append(np.array([c.centroid for c in cl]).reshape(-1, 3))
+        out["pers"].append(np.array([c.persistence for c in cl], np.float32))
+        out["nmem"].append(np.array([len(c.members) for c in cl], np.int32))
         for k in heads:
             D = np.zeros((len(cl), Z[k].shape[1]), np.float32)
             for q, c in enumerate(cl):
