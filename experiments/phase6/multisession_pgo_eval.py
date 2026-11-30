@@ -63,7 +63,7 @@ def make_ref_transform(E):
     return ref_T
 
 
-def constraints(repo, variant, cache, A, B, SA, SB, rng):
+def constraints(repo, variant, cache, A, B, SA, SB, rng, allowed=None, tag=""):
     """accepted inter-session constraints from queries of A against B: [(q, k, (x, y, yaw), score)] (pose of A's keyframe q in B's keyframe k frame)."""
     def window(s):                                                    # read each array of the (large) npz ONCE
         z = np.load(cache / f"{s}.npz")
@@ -72,7 +72,9 @@ def constraints(repo, variant, cache, A, B, SA, SB, rng):
     LB = {k: v for k, v in np.load(cache / f"light_{SB['s']}.npz").items()}
     D = np.load(repo / "outputs/p5_snail/variants" / variant / f"dist_{SA['s']}__{SB['s']}.npz")["FUSED_W7"]
     assert D.shape == (len(SA["pose"]), len(SB["pose"])) and len(WA["off"]) == len(SA["pose"]) + 1, "keyframe counts differ between the caches"
-    cf = cache / f"constraints_{SA['s']}__{SB['s']}.npz"
+    if allowed is not None:                                           # e.g. pseudo-agents: only candidates the other chunk may supply
+        D = np.where(allowed, D, np.inf)
+    cf = cache / f"constraints_{SA['s']}__{SB['s']}{tag}.npz"
     if cf.exists():
         z = np.load(cf)
         return [(int(q), int(k), zz, float(s)) for q, k, zz, s in zip(z["q"], z["k"], z["z"], z["s"])]
