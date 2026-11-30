@@ -133,6 +133,8 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--repo", type=Path, required=True)
     ap.add_argument("--out", required=True)
+    ap.add_argument("--save-raw", type=Path, default=None, help="directory: save the un-normalised ring descriptors per session")
+    ap.add_argument("--zscore", choices=["loop1", "session"], default="loop1", help="statistics of the z-scoring: loop1 (original) or each session's own")
     a = ap.parse_args()
     repo, dev = a.repo.resolve(), "cuda"
     rfe = lde._load_rfe(repo)
@@ -168,10 +170,16 @@ def main() -> None:
                     c, dsc = extended(S[s], i, offs, k)
                     rows.append(ring_descriptor(c, dsc, pcas[k]))
                 D[s][f"{k}_RING_{wn}"] = np.stack(rows)
-    # z-score with loop1 statistics, L2-normalise
+    if a.save_raw is not None:
+        a.save_raw.mkdir(parents=True, exist_ok=True)
+        for s in lde.SESSIONS:
+            np.savez(a.save_raw / f"ring_raw_{s}.npz", **D[s])
+    # z-score (loop1 statistics by default, or each session's own), L2-normalise
     for m in D[ref]:
         mu, sd = D[ref][m].mean(0), D[ref][m].std(0) + 1e-6
         for s in lde.SESSIONS:
+            if a.zscore == "session":
+                mu, sd = D[s][m].mean(0), D[s][m].std(0) + 1e-6
             X = (D[s][m] - mu) / sd
             D[s][m] = (X / np.maximum(np.linalg.norm(X, axis=1, keepdims=True), 1e-9)).astype(np.float32)
     root = repo / "outputs/p5_snail/variants"
