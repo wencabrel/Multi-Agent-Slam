@@ -70,6 +70,32 @@ def embed(feats, head, dev):
     return F.normalize(head(x) if head is not None else x, dim=-1).cpu().numpy()
 
 
+def refine(P, Q, iters=40, trim=4.0, max_shift=8.0, max_rot_deg=10.0):
+    """Rigid 2-D alignment of query-window cluster positions P onto database-window positions Q (trimmed point-to-point ICP, started at the reference
+    alignment).  Uses cluster positions only, never descriptors.  -> (R, t, inlier share within 3 m) or None if it fails / moves too far."""
+    from scipy.spatial import cKDTree
+    tree = cKDTree(Q)
+    R, t = np.eye(2), np.zeros(2)
+    for _ in range(iters):
+        Pt = P @ R.T + t
+        d, j = tree.query(Pt)
+        m = d < trim
+        if m.sum() < 30:
+            return None
+        A, B = Pt[m], Q[j[m]]
+        ca, cb = A.mean(0), B.mean(0)
+        U, _, Vt = np.linalg.svd((A - ca).T @ (B - cb))
+        dR = Vt.T @ U.T
+        if np.linalg.det(dR) < 0:
+            Vt[-1] *= -1
+            dR = Vt.T @ U.T
+        R, t = dR @ R, dR @ t + (cb - dR @ ca)
+    if np.linalg.norm(t) > max_shift or abs(np.degrees(np.arctan2(R[1, 0], R[0, 0]))) > max_rot_deg:
+        return None
+    d, _ = tree.query(P @ R.T + t)
+    return R, t, float((d <= TRUE_M).mean())
+
+
 def evaluate(SA, SB, label, heads, dev, rng):
     a, b = SA, SB
     dd = np.linalg.norm(a["xy"][:, None] - b["xy"][None], axis=-1)
@@ -79,32 +105,48 @@ def evaluate(SA, SB, label, heads, dev, rng):
     Za = {k: embed(a["feats"], h, dev) for k, h in heads.items()}
     Zb = {k: embed(b["feats"], h, dev) for k, h in heads.items()}
     ok = {k: [] for k in list(heads) + ["random"]}
-    chance, n_kf = [], 0
-    n_sampled = n_has = n_has_shift = 0
+    rnd_expected = []
+    n_pairs = n_acc = n_acc_ctl = 0
+    shifts, rots, share_real, share_ctl, share_gt = [], [], [], [], []
     for q in sel:
         iq, ib = window_clusters(a, q), window_clusters(b, nn[q])
-        if len(iq) < 5 or len(ib) < 5:
+        if len(iq) < 30 or len(ib) < 30:
             continue
+        n_pairs += 1
+        sub = lambda ix: rng.choice(ix, min(len(ix), 2500), replace=False)
+        P, Q = a["world"][iq], b["world"][ib]
+        share_gt.append(float((np.linalg.norm(P[:, None][:300] - Q[None], axis=-1).min(1) <= TRUE_M).mean()))
+        fit = refine(a["world"][sub(iq)], b["world"][sub(ib)])
+        # control: the same procedure against a WRONG database window 6 keyframes (60 m) further along
+        wrong = window_clusters(b, min(nn[q] + 6, len(b["kf_path"]) - 1))
+        ctl = refine(a["world"][sub(iq)], b["world"][sub(wrong)]) if len(wrong) >= 30 and min(nn[q] + 6, len(b["kf_path"]) - 1) != nn[q] else None
+        if ctl is not None:
+            n_acc_ctl += 1
+            share_ctl.append(ctl[2])
+        if fit is None:
+            continue
+        n_acc += 1
+        R, t, sh = fit
+        share_real.append(sh)
+        shifts.append(float(np.linalg.norm(t))); rots.append(float(abs(np.degrees(np.arctan2(R[1, 0], R[0, 0])))))
         pick = rng.choice(iq, min(Q_PER_KF, len(iq)), replace=False)
-        D = np.linalg.norm(a["world"][pick][:, None] - b["world"][ib][None], axis=-1)       # [nq, nb]
-        Dsh = np.linalg.norm(a["world"][pick][:, None] - (b["world"][ib] + np.array([40.0, 0.0]))[None], axis=-1)   # control: db shifted 40 m
-        n_sampled += len(pick); n_has += int((D.min(1) <= TRUE_M).sum()); n_has_shift += int((Dsh.min(1) <= TRUE_M).sum())
-        used = False
+        D = np.linalg.norm((a["world"][pick] @ R.T + t)[:, None] - Q[None], axis=-1)           # refined alignment
         for r in np.flatnonzero(D.min(1) <= TRUE_M):
             truth, gate = D[r] <= TRUE_M, D[r] <= GATE_M
-            chance.append(truth.sum() / gate.sum())            # expected accuracy of a random pick
-            used = True
+            rnd_expected.append(truth.sum() / gate.sum())
             for k in heads:
-                s = Zb[k][ib] @ Za[k][pick[r]]
-                ok[k].append(truth[np.where(gate, s, -9).argmax()])
+                sc = Zb[k][ib] @ Za[k][pick[r]]
+                ok[k].append(truth[np.where(gate, sc, -9).argmax()])
             ok["random"].append(truth[rng.choice(np.flatnonzero(gate))])
-        n_kf += used
-    n = len(chance)
-    return {"pair": f"{a['name']}->{b['name']} {label}", "query_keyframes_used": n_kf, "query_clusters": n,
-            "random_expected": round(float(np.mean(chance)), 3) if n else None,
-            "share_of_query_clusters_with_a_true_match": round(n_has / max(n_sampled, 1), 3),
-            "same_share_with_db_shifted_40m_control": round(n_has_shift / max(n_sampled, 1), 3),
-            "top1_gated": {k: round(float(np.mean(v)), 3) if n else None for k, v in ok.items()}}
+    n = len(rnd_expected)
+    f = lambda v: round(float(np.mean(v)), 3) if len(v) else None
+    return {"pair": f"{a['name']}->{b['name']} {label}", "revisit_pairs": n_pairs, "alignment_accepted": n_acc,
+            "median_refinement_shift_m": round(float(np.median(shifts)), 2) if shifts else None,
+            "median_refinement_rot_deg": round(float(np.median(rots)), 2) if rots else None,
+            "inlier_share_real_window": f(share_real), "inlier_share_wrong_window_control": f(share_ctl),
+            "accepted_control": n_acc_ctl, "reference_alignment_share": f(share_gt),
+            "query_clusters": n, "random_expected": f(rnd_expected),
+            "top1_gated": {k: (round(float(np.mean(v)), 3) if n else None) for k, v in ok.items()}}
 
 
 def main() -> None:
