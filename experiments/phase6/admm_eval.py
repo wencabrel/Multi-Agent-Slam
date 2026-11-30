@@ -26,7 +26,7 @@ spec.loader.exec_module(m)
 NAMES = ("loop1", "loop2", "loop3")
 
 
-def build(repo, variant, cache, class_sigmas, odo_sigmas):
+def build(repo, variant, cache, class_sigmas, odo_sigmas, cons_fn=None):
     S = {n: m.load_session(repo, n) for n in NAMES}
     st_o, sr_o = odo_sigmas[0], np.radians(odo_sigmas[1])
     off, o = {}, 0
@@ -38,7 +38,7 @@ def build(repo, variant, cache, class_sigmas, odo_sigmas):
         for ib, B in enumerate(NAMES):
             if A == B:
                 continue
-            for q, k, z, s in m.constraints(repo, variant, cache, A, B, S[A], S[B], None):
+            for q, k, z, s in (cons_fn(A, B) if cons_fn else m.constraints(repo, variant, cache, A, B, S[A], S[B], None)):
                 opp = abs(z[2]) > np.pi / 2
                 st, sr = (class_sigmas[2], np.radians(class_sigmas[3])) if opp else (class_sigmas[0], np.radians(class_sigmas[1]))
                 inter.append((ib, k, ia, q, z, st, sr, s))           # edge: pose of A's q in B's k frame -> owner B (first node k)
@@ -68,6 +68,7 @@ def main() -> None:
     ap.add_argument("--iters", type=int, default=50)
     ap.add_argument("--local-nfev", type=int, default=8)
     ap.add_argument("--no-adapt", action="store_true")
+    ap.add_argument("--ate-trace", action="store_true", help="ATE per session and cumulative consensus bytes at selected iterations")
     ap.add_argument("--alpha", type=float, default=1.0, help="over-relaxation factor")
     ap.add_argument("--knots", type=int, default=0, help="drift-field knot spacing in keyframes (0: one free pose per keyframe)")
     ap.add_argument("--grow-iters", type=int, default=0, help="rho grows geometrically from --rho to --rho-max over this many iterations (0: residual balancing)")
@@ -88,12 +89,16 @@ def main() -> None:
         C = optimise(np.vstack(P0), edges, schedule=(1e6,), max_nfev=300)
         Cs = [C[off[s] : off[s] + len(P0[s])] for s in range(3)]
     t_c = time.time() - t0
+    trace = []
+    def cb(it, X_, hist_):
+        if a.ate_trace and it in (1, 2, 3, 5, 10, 15, 20, 30, 40, 50, 75, 100, 150, 200):
+            trace.append({"iteration": it, "cumulative_MB": round(sum(h["bytes"] for h in hist_) / 1e6, 3), "ate_m": ate(X_), "primal_max_m": round(hist_[-1]["primal_m"], 4)})
+    ate = lambda Ps: {n: round(float(m.ate_of(S[n], Ps[i])), 2) for i, n in enumerate(names)}
     t0 = time.time()
-    X, hist = admm(P0, odo, inter, rho=a.rho, rho_max=a.rho_max, iters=a.iters, tol=a.tol, local_nfev=a.local_nfev, adapt=not a.no_adapt, grow_iters=a.grow_iters, knot_spacing=a.knots or None, alpha=a.alpha)
+    X, hist = admm(P0, odo, inter, rho=a.rho, rho_max=a.rho_max, iters=a.iters, tol=a.tol, local_nfev=a.local_nfev, adapt=not a.no_adapt, grow_iters=a.grow_iters, knot_spacing=a.knots or None, alpha=a.alpha, callback=cb)
     t_a = time.time() - t0
     jc, ja, j0 = objective(Cs, odo, inter), objective(X, odo, inter), objective(P0, odo, inter)
     diff = np.concatenate([np.linalg.norm(X[s][:, :2] - Cs[s][:, :2], axis=1) for s in range(3)])
-    ate = lambda Ps: {n: round(float(m.ate_of(S[n], Ps[i])), 2) for i, n in enumerate(names)}
     k = next((i for i, h in enumerate(hist) if h["primal_m"] < a.tol and h["dz_m"] < a.tol), None)
     dur = [S[n]["t"][-1] - S[n]["t"][0] for n in names]
     tot_bytes = sum(h["bytes"] for h in hist)
@@ -103,7 +108,7 @@ def main() -> None:
                       "position_difference_to_centralised_m": {"median": round(float(np.median(diff)), 3), "p95": round(float(np.percentile(diff, 95)), 3), "max": round(float(diff.max()), 3)},
                       "ate_m": {"odometry": ate(P0), "centralised": ate(Cs), "admm": ate(X)},
                       "consensus_bytes_total": int(tot_bytes), "consensus_bytes_per_s_per_session": [round(tot_bytes / 3 / d, 2) for d in dur],
-                      "seconds": {"centralised": round(t_c, 1), "admm": round(t_a, 1)}, "rho_trace": [round(h["rho"], 3) for h in hist][:: max(1, len(hist) // 12)]}), flush=True)
+                      "ate_trace": trace, "seconds": {"centralised": round(t_c, 1), "admm": round(t_a, 1)}, "rho_trace": [round(h["rho"], 3) for h in hist][:: max(1, len(hist) // 12)]}), flush=True)
 
 
 if __name__ == "__main__":

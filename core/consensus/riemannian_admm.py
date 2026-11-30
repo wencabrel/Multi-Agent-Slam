@@ -61,7 +61,7 @@ def objective(poses, odo, inter) -> float:
     return c
 
 
-def admm(poses, odo, inter, rho=1.0, rho_max=100.0, iters=50, tol=1e-3, fixed=(0, 0), local_nfev=8, adapt=True, grow_iters=0, knot_spacing=None, alpha=1.0):
+def admm(poses, odo, inter, rho=1.0, rho_max=100.0, iters=50, tol=1e-3, fixed=(0, 0), local_nfev=8, adapt=True, grow_iters=0, knot_spacing=None, alpha=1.0, callback=None):
     """poses: list of [n_s, 3] initial per session (a common frame); odo: per-session [(i, j, z, st, sr)]; inter: list of Edge.
     rho grows geometrically from `rho` to `rho_max` over `grow_iters` iterations when grow_iters > 0 (a small penalty lets the agents move into agreement, a large one then
     enforces it; a fixed rho does one or the other: measured); otherwise residual balancing if `adapt`.
@@ -172,6 +172,8 @@ def admm(poses, odo, inter, rho=1.0, rho_max=100.0, iters=50, tol=1e-3, fixed=(0
             sn.append(np.sum(_scaled(se2_log(relative(z_old[k], z[k])), e.st, e.sr) ** 2))
         by = 2 * 3 * 4 * len(inter)                                         # y_e and x_q (3 float32) per edge, per iteration
         hist.append(dict(primal_m=prim, primal_rms_m=float(np.sqrt(np.mean(np.square(pm)))) if pm else 0.0, primal_median_m=float(np.median(pm)) if pm else 0.0, dual=dual, dz_m=dz, rho=rho, bytes=by))
+        if callback is not None:
+            callback(it + 1, X, hist)
         if prim < tol and dz < tol and it > 0:                              # both: the agents agree AND the consensus variable has stopped moving
             break
         if grow_iters > 0 and it < iters - 1:
