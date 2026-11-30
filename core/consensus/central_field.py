@@ -14,7 +14,7 @@ from core.consensus.riemannian_admm import _scaled
 from core.consensus.trajectory_pgo import relative
 
 
-def optimise_fields(poses, odo, inter, spacing, fixed_session=0, max_nfev=200):
+def optimise_fields(poses, odo, inter, spacing, fixed_session=0, max_nfev=200, return_info=False, schedule=(10.0, 3.0, 1.0)):
     """poses: list of [n_s, 3] (common frame); odo: per-session [(i, j, z, st, sr)]; inter: [Edge].  -> list of corrected poses [n_s, 3]."""
     S = len(poses)
     ks = [knot_index(len(p), spacing) for p in poses]
@@ -56,7 +56,16 @@ def optimise_fields(poses, odo, inter, spacing, fixed_session=0, max_nfev=200):
         x = x0.copy()
         x[free] = xf
         return res(x)
-    sol = least_squares(r2, x0[free], jac_sparsity=Sp[:, free], max_nfev=max_nfev, x_scale="jac")
+    if schedule:                                       # graduated Huber (scales in sigma units): a wrong edge is linear, not quadratic, in the cost.
+        # measured with 5 / 10 / 20 % random wrong edges (loop2 ATE m): plain quadratic 536 / 472 / 526; (30, 10, 3) 51 / 99 / 245; (10, 3, 1) 13.2 / 40.9 / 177 (clean: 13.0)
+        xf = x0[free]
+        for sc in schedule:
+            sol = least_squares(r2, xf, jac_sparsity=Sp[:, free], loss="huber", f_scale=sc, max_nfev=max_nfev, x_scale="jac")
+            xf = sol.x
+    else:
+        sol = least_squares(r2, x0[free], jac_sparsity=Sp[:, free], max_nfev=max_nfev, x_scale="jac")
     x = x0.copy()
     x[free] = sol.x
+    if return_info:                                    # sigma-normalised residual vector [3 per edge: odometry edges in order, then inter edges] and its Jacobian
+        return poses_of(x), sol.fun, sol.jac.toarray() if hasattr(sol.jac, "toarray") else sol.jac
     return poses_of(x)
