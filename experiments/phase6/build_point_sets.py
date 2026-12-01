@@ -26,6 +26,7 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--repo", type=Path, required=True)
     ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--seed", type=int, default=0, help="seed of the random point subsets (replicates)")
     a = ap.parse_args()
     repo = a.repo.resolve()
     a.out.mkdir(parents=True, exist_ok=True)
@@ -44,7 +45,7 @@ def main() -> None:
         lo, hi = np.searchsorted(t2, bounds[:-1]), np.searchsorted(t2, bounds[1:])
         out = np.zeros((n, MAXP, 3), np.float32)
         cnt = np.zeros(n, np.int32)
-        rng = np.random.default_rng(0)
+        rng = np.random.default_rng(a.seed)
         for i in range(n):
             Ra, pa = R_all[kf[i]], p_all[kf[i]]
             P = []
