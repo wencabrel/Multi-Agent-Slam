@@ -58,10 +58,10 @@ def load_ntu(repo, payload):
             ok = (z["contrast"] >= 3) & (z["agree"] >= 4)
             edges += [(ib, int(k), ia, int(q), zz) for q, k, zz in zip(z["q"][ok], z["k"][ok], z["z"][ok])]
     ref = [S[n]["ref_xy"] + np.stack([np.array([[np.cos(y), -np.sin(y)], [np.sin(y), np.cos(y)]]) @ Et for y in S[n]["ref_yaw"]]) for n in names]
-    return names, [S[n]["pose"].copy() for n in names], ref, edges
+    return names, [S[n]["pose"].copy() for n in names], ref, edges, [S[n]["t"] for n in names], [repo / f"outputs/p5_snail/cache/ntu_{n}_oculii_ro.npz" for n in names]
 
 
-def load_snail(data):
+def load_snail(data, repo=None):
     names = list(se.NAMES)
     S = {n: se.load(data, n) for n in names}
     edges = []
@@ -70,7 +70,57 @@ def load_snail(data):
             z = np.load(data / f"constraints_128_{A}__{B}.npz")
             ok = (z["contrast"] >= 3) & (z["agree"] >= 4)
             edges += [(ib, int(k), ia, int(q), zz) for q, k, zz in zip(z["q"][ok], z["k"][ok], z["z"][ok])]
-    return names, [S[n]["pose"].copy() for n in names], [S[n]["ref_xy"] for n in names], edges
+    return names, [S[n]["pose"].copy() for n in names], [S[n]["ref_xy"] for n in names], edges, [S[n]["t"] for n in names], [repo / f"outputs/p5_snail/cache/snail_{n}_oculii_ro.npz" for n in names]
+
+
+def cloud(cache, rng):
+    """sampled static points of a session in its odometry frame: (xy [N, 2], frame time [N]); every 3rd frame, 120 points, |z_sensor| <= 4 m."""
+    z = np.load(cache, allow_pickle=True)
+    pts, off, R, p, t = z["pts"], z["offsets"], z["R"], z["p"], z["t"]
+    W, T = [], []
+    for f in range(0, len(R), 3):
+        Q = pts[off[f] : off[f + 1], :3]
+        Q = Q[np.abs(Q[:, 2]) <= 4.0]
+        if len(Q) > 120:
+            Q = Q[rng.choice(len(Q), 120, replace=False)]
+        if len(Q):
+            W.append((Q @ R[f].T + p[f])[:, :2])
+            T.append(np.full(len(Q), t[f]))
+    return np.concatenate(W), np.concatenate(T)
+
+
+def chunk_points(C, tk, P0k, Pk):
+    """the points of a chunk (clouds C = (xy, time)) in the frame of the keyframe poses Pk (the chunk's own odometry poses P0k replaced by Pk): the SE(2) correction G_k = Pk o P0k^-1
+    interpolated to the frame time."""
+    from core.consensus.trajectory_pgo import compose, inverse
+
+    W, T = C
+    m = (T >= tk[0]) & (T <= tk[-1])
+    G = np.array([compose(Pk[k], inverse(P0k[k])) for k in range(len(Pk))])
+    G[:, 2] = np.unwrap(G[:, 2])
+    g = np.stack([np.interp(T[m], tk, G[:, c]) for c in range(3)], 1)
+    w = W[m]
+    c, s = np.cos(g[:, 2]), np.sin(g[:, 2])
+    return np.stack([c * w[:, 0] - s * w[:, 1] + g[:, 0], s * w[:, 0] + c * w[:, 1] + g[:, 1]], 1)
+
+
+def pair_agreement(items):
+    """items: [(session, base points, fused points)]; for chunk pairs of different sessions: median NN distance A->B over the A points with a B point within 10 m under the base placement,
+    base vs fused (same points).  -> list of (base median, fused median)."""
+    from scipy.spatial import cKDTree
+
+    out = []
+    for i in range(len(items)):
+        for j in range(len(items)):
+            if i == j or items[i][0] == items[j][0]:
+                continue
+            d0, _ = cKDTree(items[j][1]).query(items[i][1])
+            sel = d0 < 10.0
+            if sel.sum() < 3000:
+                continue
+            d1, _ = cKDTree(items[j][2]).query(items[i][2][sel])
+            out.append((float(np.median(d0[sel])), float(np.median(d1))))
+    return out
 
 
 def odo_of(P):
@@ -110,9 +160,9 @@ def chunking(P, ref, edges, sd, K):
     return Pseg, eseg, seg_map, [ref[s][a:b] for s, a, b in seg_map]
 
 
-def chunks(name, names, P, ref, edges, seeds, K, seed0=0):
-    rng0 = np.random.default_rng(1234)
-    out = {"base": [], "fused": [], "placed": [], "n_chunks": [], "chunk_improved": []}
+def chunks(name, names, P, ref, edges, seeds, K, seed0=0, tkf=None, caches=None):
+    clouds = [cloud(c, np.random.default_rng(0)) for c in caches]
+    out = {"agree": [], "agree_share": [], "base": [], "fused": [], "placed": [], "n_chunks": [], "chunk_improved": []}
     for sd in range(seed0, seed0 + seeds):
         Pseg, eseg, seg_map, refseg = chunking(P, ref, edges, sd, K)
         odo = odo_of(Pseg)
@@ -130,12 +180,21 @@ def chunks(name, names, P, ref, edges, seeds, K, seed0=0):
         out["placed"].append(len(placed) / len(Pseg))
         imp = [rmse_align(F[i][:, :2], refseg[c]) < rmse_align(Pseg[c][:, :2], refseg[c]) for i, c in enumerate(placed)]
         out["chunk_improved"].append(float(np.mean(imp)))
-        print(f"  seed {sd}: {len(Pseg)} chunks, {len(placed)} placed, union ATE rigid placement {out['base'][-1]:.1f} -> fused {out['fused'][-1]:.1f} m, chunks improved on their own {100 * out['chunk_improved'][-1]:.0f} %", flush=True)
+        items = []
+        for i, c in enumerate(placed):
+            s_, a_, b_ = seg_map[c]
+            tk = tkf[s_][a_:b_]
+            P0k = P[s_][a_:b_]
+            items.append((s_, chunk_points(clouds[s_], tk, P0k, Pp[i]), chunk_points(clouds[s_], tk, P0k, F[i])))
+        ag = pair_agreement(items)
+        out["agree"].append(float(np.median([b / a for a, b in ag])) if ag else float("nan"))
+        out["agree_share"].append(float(np.mean([b < a for a, b in ag])) if ag else float("nan"))
+        print(f"  seed {sd}: {len(Pseg)} chunks, {len(placed)} placed, union ATE rigid placement {out['base'][-1]:.1f} -> fused {out['fused'][-1]:.1f} m, chunks improved on their own {100 * out['chunk_improved'][-1]:.0f} %, cross-session map agreement (median NN, fused / base) {out['agree'][-1]:.2f} over {len(ag)} chunk pairs, improved in {100 * out['agree_share'][-1]:.0f} %", flush=True)
     b, f = np.array(out["base"]), np.array(out["fused"])
     red = 100 * (1 - f / b)
     print(f"{name} chunk ensemble ({seeds} random chunkings, K = {K}): union ATE rigid placement {b.mean():.1f} +- {b.std(ddof=1):.1f} m -> fused {f.mean():.1f} +- {f.std(ddof=1):.1f} m; "
           f"reduction {red.mean():.1f} % +- {red.std(ddof=1):.1f} (min {red.min():.1f} %, max {red.max():.1f} %); fused better in {int((f < b).sum())} of {seeds}; chunks placed {100 * np.mean(out['placed']):.0f} %; "
-          f"chunks improved on their own {100 * np.mean(out['chunk_improved']):.0f} %", flush=True)
+          f"chunks improved on their own {100 * np.mean(out['chunk_improved']):.0f} %; cross-session MAP AGREEMENT (reference-free) median NN distance fused / base = {np.nanmean(out['agree']):.2f} +- {np.nanstd(out['agree'], ddof=1):.2f} (1.00 = no change), chunk pairs improved {100 * np.nanmean(out['agree_share']):.0f} %", flush=True)
     return out
 
 
@@ -151,16 +210,16 @@ def main() -> None:
     ap.add_argument("--dataset", choices=["NTU4DRadLM", "SNAIL"], default=None)
     a = ap.parse_args()
     repo = a.repo.resolve()
-    data = {"NTU4DRadLM": lambda: load_ntu(repo, a.ntu_payload), "SNAIL": lambda: load_snail(a.snail)}
+    data = {"NTU4DRadLM": lambda: load_ntu(repo, a.ntu_payload), "SNAIL": lambda: load_snail(a.snail, repo)}
     for name, loader in data.items():
         if a.dataset and name != a.dataset:
             continue
-        names, P, ref, edges = loader()
+        names, P, ref, edges, tkf, caches = loader()
         print(f"\n=== {name}: {len(names)} sessions, {len(edges)} edges (cross + within-session)")
         if a.only != "chunks":
             pairs(name, names, P, ref, edges)
         if a.only != "pairs":
-            chunks(name, names, P, ref, edges, a.seeds, a.chunks, a.seed0)
+            chunks(name, names, P, ref, edges, a.seeds, a.chunks, a.seed0, tkf, caches)
 
 
 if __name__ == "__main__":
