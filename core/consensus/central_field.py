@@ -14,7 +14,7 @@ from core.consensus.riemannian_admm import _scaled
 from core.consensus.trajectory_pgo import relative
 
 
-def optimise_fields(poses, odo, inter, spacing, fixed_session=0, max_nfev=200, return_info=False, schedule=(10.0, 3.0, 1.0), gnc_c2=16.0, field_prior=(10.0, 0.01745), return_weights=False):
+def optimise_fields(poses, odo, inter, spacing, fixed_session=0, max_nfev=200, return_info=False, schedule=(10.0, 3.0, 1.0), gnc_c2=16.0, field_prior=(10.0, 0.01745), return_weights=False, placement_prior=(30.0, 0.2618)):
     """poses: list of [n_s, 3] (common frame); odo: per-session [(i, j, z, st, sr)]; inter: [Edge].  -> list of corrected poses [n_s, 3]."""
     S = len(poses)
     ks = [knot_index(len(p), spacing) for p in poses]
@@ -23,7 +23,8 @@ def optimise_fields(poses, odo, inter, spacing, fixed_session=0, max_nfev=200, r
     def poses_of(x):
         return [apply_field(poses[s], ks[s], x[3 * off[s] : 3 * off[s + 1]].reshape(-1, 3)) for s in range(S)]
 
-    nodo = sum(len(o) for o in odo) + (sum(len(k) - 1 for k in ks) if field_prior else 0)      # rows before the inter-session edges: odometry + field prior
+    n_pp = (S - 1) if placement_prior else 0
+    nodo = sum(len(o) for o in odo) + (sum(len(k) - 1 for k in ks) if field_prior else 0) + n_pp      # rows before the inter-session edges: odometry + field prior + placement prior
     w = np.ones(len(inter))                            # inter-session edge weights (graduated non-convexity, truncated least squares)
 
     def res(x):
@@ -36,6 +37,10 @@ def optimise_fields(poses, odo, inter, spacing, fixed_session=0, max_nfev=200, r
             for s in range(S):                         # unobservable slow global rotation (all inter-session edges are relative) that GNC's many solves wander along
                 c = x[3 * off[s] : 3 * off[s + 1]].reshape(-1, 3)
                 out.append((np.diff(c, axis=0) / np.array([field_prior[0], field_prior[0], field_prior[1]])).ravel())
+        if placement_prior:                            # a session may be corrected within the tolerance its placement was made with (30 m / 15 deg), no further: with every edge of a
+            for s in range(S):                         # weakly supported chunk rejected nothing anchors its overall placement (its own odometry is invariant to a rigid motion) and it flew 1382 m
+                if s != fixed_session:
+                    out.append(x[3 * off[s] : 3 * off[s] + 3] / np.array([placement_prior[0], placement_prior[0], placement_prior[1]]))
         for e, we in zip(inter, w):
             out.append(np.sqrt(we) * _scaled(relative(P[e.pa][e.ia], P[e.pb][e.ib]) - e.z, e.st, e.sr))
         return np.concatenate(out)
@@ -45,7 +50,7 @@ def optimise_fields(poses, odo, inter, spacing, fixed_session=0, max_nfev=200, r
         j = min(int(np.searchsorted(k, node, side="right") - 1), len(k) - 2) if len(k) > 1 else 0
         return {off[s] + j, off[s] + min(j + 1, len(k) - 1)}
 
-    nres = sum(len(o) for o in odo) + len(inter) + (sum(len(k) - 1 for k in ks) if field_prior else 0)
+    nres = sum(len(o) for o in odo) + len(inter) + (sum(len(k) - 1 for k in ks) if field_prior else 0) + n_pp
     Sp = lil_matrix((3 * nres, 3 * off[-1]), dtype=int)
     r = 0
     for s in range(S):
@@ -58,6 +63,11 @@ def optimise_fields(poses, odo, inter, spacing, fixed_session=0, max_nfev=200, r
             for j in range(len(ks[s]) - 1):
                 for g in (off[s] + j, off[s] + j + 1):
                     Sp[3 * r : 3 * r + 3, 3 * g : 3 * g + 3] = 1
+                r += 1
+    if placement_prior:
+        for s in range(S):
+            if s != fixed_session:
+                Sp[3 * r : 3 * r + 3, 3 * off[s] : 3 * off[s] + 3] = 1
                 r += 1
     for e in inter:
         for g in kn(e.pa, e.ia) | kn(e.pb, e.ib):
