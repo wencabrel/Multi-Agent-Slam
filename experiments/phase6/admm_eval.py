@@ -18,6 +18,7 @@ import numpy as np
 
 from core.consensus.central_field import optimise_fields
 from core.consensus.placement import place_sessions
+from core.consensus.segments import split
 from core.consensus.riemannian_admm import Edge, admm, objective
 from core.consensus.trajectory_pgo import compose, inverse, optimise, relative
 
@@ -27,7 +28,7 @@ spec.loader.exec_module(m)
 NAMES = ("loop1", "loop2", "loop3")
 
 
-def build(repo, variant, cache, class_sigmas, odo_sigmas, cons_fn=None):
+def build(repo, variant, cache, class_sigmas, odo_sigmas, cons_fn=None, gap_thresh=None):
     S = {n: m.load_session(repo, n) for n in NAMES}
     st_o, sr_o = odo_sigmas[0], np.radians(odo_sigmas[1])
     off, o = {}, 0
@@ -45,8 +46,12 @@ def build(repo, variant, cache, class_sigmas, odo_sigmas, cons_fn=None):
                 inter.append((ib, k, ia, q, z, st, sr, s))           # edge: pose of A's q in B's k frame -> owner B (first node k)
     P = [S[n]["pose"].copy() for n in NAMES]
     odo = [[(k, k + 1, relative(S[n]["pose"][k], S[n]["pose"][k + 1]), st_o, sr_o) for k in range(len(S[n]["pose"]) - 1)] for n in NAMES]
+    seg_map = None
+    if gap_thresh:                                                    # every continuous stretch of a session becomes its own session of the graph (core.consensus.segments)
+        P, odo, inter, seg_map = split(P, inter, [S[n]["t"] for n in NAMES], (st_o, sr_o), gap_thresh)
     P = place_sessions(P, inter)                                      # sessions placed in loop1's frame by consensus among the edges (core.consensus.placement)
-    return S, P, odo, [Edge(e[0], e[1], e[2], e[3], e[4], e[5], e[6]) for e in inter]
+    edges = [Edge(e[0], e[1], e[2], e[3], e[4], e[5], e[6]) for e in inter]
+    return (S, P, odo, edges, seg_map) if gap_thresh else (S, P, odo, edges)
 
 
 def main() -> None:
