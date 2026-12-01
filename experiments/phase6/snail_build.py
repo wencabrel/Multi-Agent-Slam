@@ -28,9 +28,10 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--repo", type=Path, required=True)
     ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--seed", type=int, default=0, help="seed of the random point subsets (replicates)")
     a = ap.parse_args()
     a.out.mkdir(parents=True, exist_ok=True)
-    rng = np.random.default_rng(0)
+    rng = np.random.default_rng(a.seed)
     for s in SESSIONS:
         z = np.load(a.repo / f"outputs/p5_snail/cache/snail_{s}_oculii_ro.npz", allow_pickle=True)
         pts, off, R, p, t = z["pts"], z["offsets"], z["R"], z["p"], z["t"]
