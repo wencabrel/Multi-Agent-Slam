@@ -17,6 +17,7 @@ from pathlib import Path
 import numpy as np
 
 from core.consensus.central_field import optimise_fields
+from core.consensus.placement import place_sessions
 from core.consensus.riemannian_admm import Edge, admm, objective
 from core.consensus.trajectory_pgo import compose, inverse, optimise, relative
 
@@ -44,35 +45,7 @@ def build(repo, variant, cache, class_sigmas, odo_sigmas, cons_fn=None):
                 inter.append((ib, k, ia, q, z, st, sr, s))           # edge: pose of A's q in B's k frame -> owner B (first node k)
     P = [S[n]["pose"].copy() for n in NAMES]
     odo = [[(k, k + 1, relative(S[n]["pose"][k], S[n]["pose"][k + 1]), st_o, sr_o) for k in range(len(S[n]["pose"]) - 1)] for n in NAMES]
-    # initialise sessions 1, 2 in loop1's frame by CONSENSUS: every edge between the session and the placed ones proposes a rigid offset; the offset that most
-    # other edges agree with (inlier tolerance 30 m / 15 deg, loose because the odometry drifts over hundreds of metres) is taken.  A single best-scoring edge
-    # fails when it is wrong (loop1 ATE 1091 m).
-    placed = {0}
-    for s_ in (1, 2):
-        cur, tgt = [], []
-        for e in inter:
-            if e[0] == s_ and e[2] in placed:                          # s_ owns the edge: its node e[1] relates to the placed node e[3] by z
-                cur.append(P[s_][e[1]])
-                tgt.append(compose(P[e[2]][e[3]], inverse(e[4])))
-            elif e[2] == s_ and e[0] in placed:                        # the placed session owns it: s_'s node e[3] is at compose(placed node, z)
-                cur.append(P[s_][e[3]])
-                tgt.append(compose(P[e[0]][e[1]], e[4]))
-        cur, tgt = np.array(cur), np.array(tgt)
-        dth = (tgt[:, 2] - cur[:, 2] + np.pi) % (2 * np.pi) - np.pi                       # candidate i: rotate by dth[i], translate so cur[i] -> tgt[i]
-        c, sn = np.cos(dth), np.sin(dth)
-        t = tgt[:, :2] - np.stack([c * cur[:, 0] - sn * cur[:, 1], sn * cur[:, 0] + c * cur[:, 1]], 1)
-        best, best_n = 0, -1
-        for i in range(len(cur)):
-            mx = c[i] * cur[:, 0] - sn[i] * cur[:, 1] + t[i, 0]
-            my = sn[i] * cur[:, 0] + c[i] * cur[:, 1] + t[i, 1]
-            ok = (np.hypot(mx - tgt[:, 0], my - tgt[:, 1]) < 30.0) & (np.abs((cur[:, 2] + dth[i] - tgt[:, 2] + np.pi) % (2 * np.pi) - np.pi) < np.radians(15))
-            if ok.sum() > best_n:
-                best, best_n = i, int(ok.sum())
-        R_ = np.array([[c[best], -sn[best]], [sn[best], c[best]]])
-        P[s_] = P[s_].copy()
-        P[s_][:, :2] = P[s_][:, :2] @ R_.T + t[best]
-        P[s_][:, 2] = (P[s_][:, 2] + dth[best] + np.pi) % (2 * np.pi) - np.pi
-        placed.add(s_)
+    P = place_sessions(P, inter)                                      # sessions placed in loop1's frame by consensus among the edges (core.consensus.placement)
     return S, P, odo, [Edge(e[0], e[1], e[2], e[3], e[4], e[5], e[6]) for e in inter]
 
 
