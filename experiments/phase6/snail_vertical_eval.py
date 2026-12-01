@@ -77,6 +77,7 @@ def main() -> None:
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--M", type=int, default=128)
     ap.add_argument("--contrast", type=float, default=3.0)
+    ap.add_argument("--intra", action="store_true", help="include the within-session closures")
     a = ap.parse_args()
     repo = a.repo.resolve()
     names = se.NAMES
@@ -84,7 +85,7 @@ def main() -> None:
     inter = []
     for ia, A in enumerate(names):
         for ib, B in enumerate(names):
-            if A == B:
+            if A == B and not a.intra:
                 continue
             z = np.load(a.out / f"constraints_{a.M}_{A}__{B}.npz")
             ok = (z["contrast"] >= a.contrast) & (z["agree"] >= 4)

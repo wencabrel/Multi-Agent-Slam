@@ -31,7 +31,8 @@ spec = importlib.util.spec_from_file_location("payload_compare", HERE / "payload
 pc = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(pc)
 NAMES = ("R", "S", "D")
-PAIRS = [("R", "S"), ("S", "R"), ("R", "D"), ("D", "R"), ("S", "D"), ("D", "S")]
+PAIRS = [("R", "S"), ("S", "R"), ("R", "D"), ("D", "R"), ("S", "D"), ("D", "S"), ("R", "R"), ("S", "S"), ("D", "D")]   # the last three: within-session closures (pairs 6-8)
+MIN_GAP = 30
 ODO_SIG, INTER_SIG = (0.141, np.radians(0.578)), (1.39, np.radians(0.91))
 
 
@@ -67,6 +68,9 @@ def stage_constraints(a):
     fa /= np.maximum(np.linalg.norm(fa, axis=1, keepdims=True), 1e-9)
     fb /= np.maximum(np.linalg.norm(fb, axis=1, keepdims=True), 1e-9)
     D = 1.0 - fa @ fb.T
+    if A == B:                                                     # within-session closures: candidates at least MIN_GAP keyframes away (a neighbour in time matches trivially)
+        idx = np.arange(len(D))
+        D = np.where(np.abs(idx[:, None] - idx[None, :]) >= MIN_GAP, D, np.inf)
     WA, WB = pc.windows_points(ZA, a.M), pc.windows_points(ZB, a.M)
     cons = pc.constraints(WA, WB, D, {"p": ZB["p"], "R": ZB["R"]})
     np.savez(a.out / f"constraints_{a.M}_{A}__{B}.npz", q=[c[0] for c in cons], k=[c[1] for c in cons], z=np.array([c[2] for c in cons]).reshape(-1, 3),
@@ -80,7 +84,7 @@ def stage_fuse(a):
     inter, errs, per_pair, cls = [], [], {}, {"same": 0, "opposite": 0}
     for ia, A in enumerate(NAMES):
         for ib, B in enumerate(NAMES):
-            if A == B:
+            if A == B and not a.intra:
                 continue
             z = np.load(a.out / f"constraints_{a.M}_{A}__{B}.npz")
             ok = (z["contrast"] >= a.contrast) & (z["agree"] >= 4)
@@ -118,6 +122,7 @@ def main() -> None:
     ap.add_argument("--pair", type=int, default=0)
     ap.add_argument("--M", type=int, default=128)
     ap.add_argument("--contrast", type=float, default=3.0)
+    ap.add_argument("--intra", action="store_true", help="include the within-session closures (pairs 6-8)")
     a = ap.parse_args()
     a.out.mkdir(parents=True, exist_ok=True)
     (stage_constraints if a.stage == "constraints" else stage_fuse)(a)
