@@ -52,11 +52,18 @@ def main() -> None:
     Pz = [dict(np.load(a.pts / f"pts_ntu_{n}_oculii.npz")) for n in ae.NAMES]
     H = [ground_height(p["pts"], p["cnt"], p["R"], p["p"]) for p in Pz]
     ed = [(e.pa, e.ia, e.pb, e.ib, abs(e.z[2]) < np.pi / 2) for e, k in zip(inter, keep) if k]
-    for name, sel, sp in (("all edges, spacing 50", lambda e: True, 50), ("same-direction only, spacing 50", lambda e: e[4], 50), ("all edges, spacing 100", lambda e: True, 100), ("all edges, spacing 25", lambda e: True, 25)):
+    print("ATE 3D / horizontal / vertical (m): odometry -> horizontal fusion -> + vertical fusion (variance components estimated from the data, no reference)")
+    C, info = fuse_vertical([len(p) for p in P0], H, [e[:4] for e in ed], spacing=50, return_info=True)
+    print(f"estimated vertical sigma per session (m/keyframe) {info['sigma_drift_per_keyframe_m']}, edge {info['sigma_edge_m']} m")
+    for i, n in enumerate(ae.NAMES):
+        o, f, b = comps(S[n], S[n]["pose"]), comps(S[n], F[i]), comps(S[n], F[i], C[i])
+        print(f"  {n}: {o[0]:.1f}/{o[1]:.1f}/{o[2]:.1f}  ->  {f[0]:.1f}/{f[1]:.1f}/{f[2]:.1f}  ->  {b[0]:.1f}/{b[1]:.1f}/{b[2]:.1f}")
+    print("variants (vertical ATE per session | 3-D ATE per session):")
+    for name, sel, sp in (("all edges, spacing 25", lambda e: True, 25), ("all edges, spacing 100", lambda e: True, 100), ("same-direction edges only", lambda e: e[4], 50)):
         E = [e[:4] for e in ed if sel(e)]
-        C = fuse_vertical([len(p) for p in P0], H, E, spacing=sp)
-        r = [comps(S[n], F[i], C[i]) for i, n in enumerate(ae.NAMES)]
-        print(f"{name:34s} edges {len(E):3d} | vertical ATE {[round(x[2], 1) for x in r]} | 3D ATE {[round(x[0], 1) for x in r]}")
+        Cv = fuse_vertical([len(p) for p in P0], H, E, spacing=sp)
+        r = [comps(S[n], F[i], Cv[i]) for i, n in enumerate(ae.NAMES)]
+        print(f"  {name:30s} edges {len(E):3d} | {[round(x[2], 1) for x in r]} | {[round(x[0], 1) for x in r]}")
 
 
 if __name__ == "__main__":
