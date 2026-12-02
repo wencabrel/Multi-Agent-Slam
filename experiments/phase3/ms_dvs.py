@@ -170,7 +170,9 @@ def build_condition_seeds(cond, repo, rig, caches, Z, regions, pc, holdout=None)
             cams.append({"K": rig.K, "world_cam": wc, "world_view": T(wv), "full_proj": T(full), "center": T(ctr), "tanx": float(tx), "tany": float(ty), "W": rig.size[0], "H": rig.size[1]})
             imgs.append(torch.from_numpy(np.ascontiguousarray(im[..., ::-1])).permute(2, 0, 1).cuda())
             sess.append(n)
-            if not use_seeds or SEED_MODE == "radar":                  # the radar-only baseline needs neither image priors nor per-image seeds
+            if not use_seeds or SEED_MODE == "radar":                  # radar-only: no image priors needed (radar seeds are already added above)
+                continue
+            if pc.get(n) is None:                                        # safety: if priors weren't loaded for this session we can't seed from images
                 continue
             # anchor the depth against this image's nearest radar frame (frame index at image time)
             f = int(np.argmin(abs(c["t"] - ti)))
@@ -188,9 +190,13 @@ def build_condition_seeds(cond, repo, rig, caches, Z, regions, pc, holdout=None)
             if HOOD is not None:
                 lp.reject = HOOD
             xi, ci, cli, fpi = seeds_from_image(lp, wc, rig.K, rig.dist, im, max_depth=MAX_DEPTH)
-            if SEED_MODE == "hybrid":
-                dseed = fpi * rig.K[0, 0] / 4.0                                      # seed depth from its footprint (stride 4)
-                kh = (cli == 4) | (dseed >= 20.0) | ((cli == 1) & (dseed <= 12.0))
+            if SEED_MODE == "hybrid":                                                # near road, building up to 25 m, foliage ("other") up to 15 m (depth accurate there), sky (sky_env handles sky separately: drop these here)
+                dseed = fpi * rig.K[0, 0] / 4.0
+                kh = ((cli == 1) & (dseed <= 15.0)) | ((cli == 2) & (dseed <= 25.0)) | ((cli == 0) & (dseed <= 15.0))
+                xi, ci, cli, fpi = xi[kh], ci[kh], cli[kh], fpi[kh]
+            elif SEED_MODE == "radar_plus":                                          # radar covers structural surfaces (walls, posts); foliage, road and buildings need image seeds; sky handled by sky_env
+                dseed = fpi * rig.K[0, 0] / 4.0
+                kh = ((cli == 0) & (dseed >= 2.0) & (dseed <= 18.0)) | ((cli == 1) & (dseed <= 15.0)) | ((cli == 2) & (dseed <= 25.0))
                 xi, ci, cli, fpi = xi[kh], ci[kh], cli[kh], fpi[kh]
             xyz_all.append(xi)
             rgb_all.append(ci)
@@ -339,7 +345,7 @@ def main() -> None:
     ap.add_argument("--iters", type=int, default=8000)
     ap.add_argument("--holdout", default=None)
     ap.add_argument("--voxel", type=float, default=0.15)
-    ap.add_argument("--seed-mode", default="dense", choices=["dense", "hybrid", "radar"])
+    ap.add_argument("--seed-mode", default="dense", choices=["dense", "hybrid", "radar", "radar_plus"])
     ap.add_argument("--hood", type=Path, default=None)
     ap.add_argument("--densify", action="store_true")
     ap.add_argument("--time-offset", type=float, default=0.0)
@@ -367,7 +373,7 @@ def main() -> None:
     needed = set()
     for cond in a.conditions:
         needed |= {cond.split("-", 1)[1]} if cond.startswith(("single-", "gt-")) else set(mc.NAMES)
-    pc = {} if a.seed_mode == "radar" else load_priors(a.ms, sorted(needed), rig)
+    pc = {} if a.seed_mode == "radar" else load_priors(a.ms, sorted(needed), rig)                   # radar-only needs no image priors; all other modes do
     print(f"image priors for {sorted(pc)} ({'none needed in radar mode' if a.seed_mode == 'radar' else 'loaded'})", flush=True)
     log = lambda s: print(s, flush=True)
     results = {}
