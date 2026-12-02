@@ -84,7 +84,7 @@ class GaussianModel:
 
     def update_lr(self, it, total):
         t = min(it / total, 1.0)
-        lr = math.exp(math.log(self.xyz_lr0) * (1 - t) + math.log(self.xyz_lr1) * t)
+        lr = 0.0 if self.xyz_lr0 == 0.0 else math.exp(math.log(self.xyz_lr0) * (1 - t) + math.log(self.xyz_lr1) * t)
         for g in self.opt.param_groups:
             if g["name"] == "xyz":
                 g["lr"] = lr
@@ -165,6 +165,48 @@ class GaussianModel:
         self.grad_accum = torch.zeros(n, 1, device=self.device)
         self.denom = torch.zeros(n, 1, device=self.device)
         self.max_radii = torch.zeros(n, device=self.device)
+
+    def interpolate(self, opacity_thresh=0.3, k=4, dmax=0.6, min_gap=0.12, max_new=150_000):
+        """geometry-aware densification (Super4DR Sec. IV-B2, Eq. 28-29): for each opaque Gaussian, its k nearest opaque neighbours within dmax; a new Gaussian at the mean of the neighbours, colour
+        interpolated with inverse-distance weights, scale = mean neighbour distance, opacity 0.1, identity rotation.  Placement follows the local geometry, not the rendering gradient (which put the
+        gradient-split Gaussians off the surface: precision 0.41 -> 0.29 in the stage-1 baseline).  New centres closer than min_gap to an existing centre are dropped (no redundant points)."""
+        from scipy.spatial import cKDTree
+
+        op = torch.sigmoid(self.opacity).squeeze()
+        idx = torch.nonzero(op > opacity_thresh).squeeze(1)
+        if len(idx) < k + 1:
+            return 0
+        P = self.xyz[idx].detach().cpu().numpy()
+        d, nb = cKDTree(P).query(P, k=k + 1)
+        d, nb = d[:, 1:], nb[:, 1:]
+        ok = d.max(1) <= dmax
+        if ok.sum() == 0:
+            return 0
+        Pn = P[nb[ok]]                                              # [M, k, 3]
+        new = Pn.mean(1)
+        w = 1.0 / np.maximum(d[ok], 1e-3)
+        w = w / w.sum(1, keepdims=True)
+        col = (self.f_dc[idx].detach().cpu().numpy()[nb[ok]] * w[..., None]).sum(1)
+        sc = d[ok].mean(1)
+        gap, _ = cKDTree(self.xyz.detach().cpu().numpy()).query(new)
+        keep = gap > min_gap
+        new, col, sc = new[keep], col[keep], sc[keep]
+        if len(new) > max_new:
+            sel = np.random.default_rng(0).choice(len(new), max_new, replace=False)
+            new, col, sc = new[sel], col[sel], sc[sel]
+        if len(new) == 0:
+            return 0
+        dev = self.device
+        rot = torch.zeros(len(new), 4, device=dev)
+        rot[:, 0] = 1
+        self._extend_opt({
+            "xyz": torch.tensor(new, dtype=torch.float32, device=dev), "f_dc": torch.tensor(col, dtype=torch.float32, device=dev),
+            "opacity": inv_sigmoid(0.1 * torch.ones(len(new), 1, device=dev)), "scaling": torch.log(torch.tensor(sc, dtype=torch.float32, device=dev))[:, None].repeat(1, 3), "rotation": rot})
+        n = len(self.xyz)
+        self.grad_accum = torch.zeros(n, 1, device=dev)
+        self.denom = torch.zeros(n, 1, device=dev)
+        self.max_radii = torch.zeros(n, device=dev)
+        return len(new)
 
     def reset_opacity(self):
         new = inv_sigmoid(torch.clamp_max(torch.sigmoid(self.opacity), 0.01)).detach().clone().requires_grad_(True)

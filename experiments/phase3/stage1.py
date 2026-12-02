@@ -138,6 +138,10 @@ def main() -> None:
     ap.add_argument("--keep", type=float, default=0.25, help="fraction of the map points kept for initialisation (paper: 25 %)")
     ap.add_argument("--gt-voxel", type=float, default=0.1)
     ap.add_argument("--time-offset", type=float, default=0.0, help="seconds added to the image timestamps")
+    ap.add_argument("--no-densify", action="store_true")
+    ap.add_argument("--ground", type=Path, default=None, help="ground_points.npz (stage 2a): depth-assisted ground completion points added to the radar map")
+    ap.add_argument("--interp", action="store_true", help="geometry-aware interpolation densification every 500 iterations from 1000 to iters/2")
+    ap.add_argument("--freeze-xyz", action="store_true", help="Gaussian centres are not optimised (isolates what colour / opacity alone say about the radar points)")
     ap.add_argument("--rmin", type=float, default=0.0)
     ap.add_argument("--rmax", type=float, default=1e9)
     ap.add_argument("--no-lidar", action="store_true")
@@ -154,6 +158,13 @@ def main() -> None:
     if a.keep < 1:
         pts = pts[rng.random(len(pts)) < a.keep]
     print(f"radar map: {len(pts)} points after voxel {a.voxel} m and keeping {a.keep:.0%} ({time.time() - t0:.0f}s)", flush=True)
+    ground_rgb = None
+    if a.ground is not None:
+        g = np.load(a.ground)
+        pts = np.concatenate([pts, g["xyz"].astype(np.float64)])
+        ground_rgb = g["rgb"]
+        res["ground_points"] = len(g["xyz"])
+        print(f"+ {len(g['xyz'])} ground-completion points -> {len(pts)} map points", flush=True)
     cams, imgs, ids = cameras(rig, a.cp, dev, a.time_offset)
     n = len(cams)
     test = np.arange(n)[::8]
@@ -173,13 +184,17 @@ def main() -> None:
         print(f"LiDAR GT: {len(gt)} points, {len(gt_c)} in view; raw radar map in view ({pm.sum()} pts): F {m0['fscore']:.3f} (P {m0['precision']:.3f} R {m0['recall']:.3f}) CD {m0['cd']:.3f} MHD {m0['mhd']:.3f}", flush=True)
 
     col, seen = init_colours(pts, cams, imgs, dev)
+    if ground_rgb is not None:
+        col[-len(ground_rgb):] = ground_rgb                           # ground points carry the colour of their own pixel
     print(f"colour init: {100 * seen:.0f}% of points seen by a sampled camera", flush=True)
     cc = np.array([c["world_cam"][:3, 3] for c in cams])
     extent = float(1.1 * np.linalg.norm(cc - cc.mean(0), axis=1).max())
     model = GaussianModel(pts, col, extent, dev)
     print(f"scene extent {extent:.1f} m, {len(model.xyz)} Gaussians", flush=True)
 
-    dens_end = a.iters // 2
+    dens_end = 0 if a.no_densify else a.iters // 2
+    if a.freeze_xyz:
+        model.xyz_lr0 = model.xyz_lr1 = 0.0
     for it in range(1, a.iters + 1):
         model.update_lr(it, a.iters)
         i = int(rng.choice(train))
@@ -198,6 +213,8 @@ def main() -> None:
                 model.densify_and_prune()
             if it < dens_end and it % 3000 == 0:
                 model.reset_opacity()
+            if a.interp and 1000 <= it < a.iters // 2 and it % 500 == 0:
+                model.interpolate()
         if it % 500 == 0 or it == a.iters:
             print(f"it {it}: loss {float(loss):.4f}, Gaussians {len(model.xyz)}, {time.time() - t0:.0f}s", flush=True)
 
@@ -214,6 +231,14 @@ def main() -> None:
         am = in_frusta(allc, [cams[i] for i in range(0, n, 5)])
         m2 = fscore_cd_mhd(allc[am], gt_c)
         res["optimised_map_all_gaussians"] = m2
+        opa = torch.sigmoid(model.opacity).squeeze().detach().cpu().numpy()
+        res["by_opacity"] = {}
+        for th in (0.0, 0.02, 0.05, 0.1, 0.2, 0.4):
+            k = (opa > th) & am
+            if k.sum() > 100:
+                mm = fscore_cd_mhd(allc[k], gt_c)
+                res["by_opacity"][str(th)] = {**mm, "n": int(k.sum())}
+                print(f"  opacity > {th:.2f}: {int(k.sum()):7d} Gaussians  F {mm['fscore']:.3f} (P {mm['precision']:.3f} R {mm['recall']:.3f})", flush=True)
         print(f"all Gaussian centres in view ({am.sum()} of {len(allc)}): F {m2['fscore']:.3f} (P {m2['precision']:.3f} R {m2['recall']:.3f}) CD {m2['cd']:.3f} MHD {m2['mhd']:.3f}", flush=True)
         print(f"optimised Gaussian centres in view ({cm.sum()} of {len(cen)}): F {m1['fscore']:.3f} (P {m1['precision']:.3f} R {m1['recall']:.3f}) CD {m1['cd']:.3f} MHD {m1['mhd']:.3f}", flush=True)
     (a.out / "result.json").write_text(json.dumps(res, indent=1))
