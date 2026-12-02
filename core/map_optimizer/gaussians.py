@@ -326,6 +326,22 @@ class GaussianModel:
                                               scales=torch.exp(self.scaling), rotations=F.normalize(self.rotation), cov3D_precomp=None)
         return img, radii, screen
 
+    def render_depth(self, cam):
+        """Differentiable depth render in ONE rasterizer pass: the camera-space z of each Gaussian goes in colour channel 0, a constant 1 in channel 1 (the accumulated opacity), so
+        depth = channel0 / channel1 is the alpha-weighted depth of the surface at the pixel.  -> (depth [1, H, W], alpha [1, H, W]).  Gradients flow to the Gaussian centres, opacities and scales."""
+        from diff_gaussian_rasterization import GaussianRasterizationSettings, GaussianRasterizer
+
+        w2c = cam["world_view"].T                                                    # rasterizer convention: world_view = w2c^T
+        z = (self.xyz @ w2c[:3, :3].T + w2c[:3, 3])[:, 2:3]
+        cols = torch.cat([z, torch.ones_like(z), torch.zeros_like(z)], 1)
+        sett = GaussianRasterizationSettings(image_height=cam["H"], image_width=cam["W"], tanfovx=cam["tanx"], tanfovy=cam["tany"], bg=torch.zeros(3, device=self.device), scale_modifier=1.0,
+                                             viewmatrix=cam["world_view"], projmatrix=cam["full_proj"], sh_degree=0, campos=cam["center"], prefiltered=False, debug=False)
+        screen = torch.zeros_like(self.xyz, requires_grad=True)
+        img, _ = GaussianRasterizer(sett)(means3D=self.xyz, means2D=screen, shs=None, colors_precomp=cols, opacities=torch.sigmoid(self.opacity), scales=torch.exp(self.scaling),
+                                          rotations=F.normalize(self.rotation), cov3D_precomp=None)
+        alpha = img[1:2]
+        return img[0:1] / alpha.clamp_min(1e-4), alpha
+
     @torch.no_grad()
     def render_alpha(self, cam):
         """[1, H, W] accumulated opacity of the Gaussians at every pixel (1 - transmittance): white colours on a black background."""

@@ -46,6 +46,10 @@ GRAD_THRESH = 5e-4                                            # densification th
 DENSIFY_UNTIL = 0.5                                           # fraction of the iterations during which Gaussians are added
 MV_WINDOW = 0                                                 # multi-view overlap regularisation (Super4DR IV-D, own simpler variant): for every training step, also render two neighbouring images (|i - j| <= MV_WINDOW frames) and add their L1 to the loss, so Gaussians must render consistently across views (reduces overfitting of high-density maps)
 MV_WEIGHT = 0.3
+DEPTH_W = 0.0                                                 # weight of the depth loss (relative L1 between the rendered depth and the radar-anchored monocular depth prior); 0 = off
+DEPTH_MAX = 30.0                                              # the prior is trusted up to this depth (m)
+FAR_OTHER = 18.0                                              # radar_plus: foliage ('other' class) image seeds are kept up to this depth (m)
+FAR_BUILDING = 25.0                                           # ... building seeds up to this depth
 ANISO_MAX = 0.0                                               # hard limit on the ratio between the longest and the shortest Gaussian axis (0 = off): stops needle-like Gaussians stretched along viewing rays (streaks, radial fans)
 SAVE_MODEL = None                                             # path: dump the trained Gaussians (+ sky map) for offline analysis
 SKY_PRUNE = False                                             # Super4DR sky-floater decoupling: at the end of densification, prune Gaussians that project into the sky mask across many views
@@ -129,7 +133,7 @@ def build_condition_seeds(cond, repo, rig, caches, Z, regions, pc, holdout=None)
     mapx, mapy = undistort_maps(rig.K, rig.dist, rig.size)
     Rc, Tc = rig.C[:3, :3], rig.C[:3, 3]
     xyz_all, rgb_all, cls_all, fp_all = [], [], [], []
-    cams, imgs, sess, img_idx = [], [], [], []
+    cams, imgs, sess, img_idx, dep_priors = [], [], [], [], []
     for n in sessions:
         tk, P0 = Z[f"t_{n}"], Z[f"P0_{n}"]
         c = caches[n]
@@ -174,7 +178,7 @@ def build_condition_seeds(cond, repo, rig, caches, Z, regions, pc, holdout=None)
             T = lambda a: torch.tensor(a, dtype=torch.float32, device="cuda")
             cams.append({"K": rig.K, "world_cam": wc, "world_view": T(wv), "full_proj": T(full), "center": T(ctr), "tanx": float(tx), "tany": float(ty), "W": rig.size[0], "H": rig.size[1]})
             imgs.append(torch.from_numpy(np.ascontiguousarray(im[..., ::-1])).permute(2, 0, 1).cuda())
-            sess.append(n); img_idx.append(i)
+            sess.append(n); img_idx.append(i); dep_priors.append(None)
             if not use_seeds or SEED_MODE == "radar":                  # radar-only: no image priors needed (radar seeds are already added above)
                 continue
             if pc.get(n) is None:                                        # safety: if priors weren't loaded for this session we can't seed from images
@@ -194,6 +198,8 @@ def build_condition_seeds(cond, repo, rig, caches, Z, regions, pc, holdout=None)
             lp.valid, lp.sky, lp.road, lp.building = scaled["valid"], scaled["sky"], scaled["road"], scaled["building"]
             if HOOD is not None:
                 lp.reject = HOOD
+            if DEPTH_W > 0:                                                           # the prior lives in the raw (distorted) image: bring depth and validity to the undistorted frame the model renders in
+                dep_priors[-1] = (cv2.remap(lp.depth.astype(np.float32), mapx, mapy, cv2.INTER_LINEAR), cv2.remap(lp.valid.astype(np.uint8), mapx, mapy, cv2.INTER_NEAREST).astype(bool))
             xi, ci, cli, fpi = seeds_from_image(lp, wc, rig.K, rig.dist, im, max_depth=MAX_DEPTH)
             if SEED_MODE == "hybrid":                                                # near road, building up to 25 m, foliage ("other") up to 15 m (depth accurate there), sky (sky_env handles sky separately: drop these here)
                 dseed = fpi * rig.K[0, 0] / 4.0
@@ -201,7 +207,7 @@ def build_condition_seeds(cond, repo, rig, caches, Z, regions, pc, holdout=None)
                 xi, ci, cli, fpi = xi[kh], ci[kh], cli[kh], fpi[kh]
             elif SEED_MODE == "radar_plus":                                          # radar covers structural surfaces (walls, posts); foliage, road and buildings need image seeds; sky handled by sky_env
                 dseed = fpi * rig.K[0, 0] / 4.0
-                kh = ((cli == 0) & (dseed >= 2.0) & (dseed <= 18.0)) | ((cli == 1) & (dseed <= 15.0)) | ((cli == 2) & (dseed <= 25.0))
+                kh = ((cli == 0) & (dseed >= 2.0) & (dseed <= FAR_OTHER)) | ((cli == 1) & (dseed <= 15.0)) | ((cli == 2) & (dseed <= FAR_BUILDING))
                 xi, ci, cli, fpi = xi[kh], ci[kh], cli[kh], fpi[kh]
             xyz_all.append(xi)
             rgb_all.append(ci)
@@ -212,7 +218,7 @@ def build_condition_seeds(cond, repo, rig, caches, Z, regions, pc, holdout=None)
     cls = np.concatenate(cls_all)
     fp = np.concatenate(fp_all)
     seeds = build_seeds(xyz, rgb, cls, fp, voxel=VOXEL, scale_k=SCALE_K, op_img=OP_OTHER)
-    return seeds, cams, imgs, np.array(sess), np.array(img_idx)
+    return seeds, cams, imgs, np.array(sess), np.array(img_idx), dep_priors
 
 
 def psnr(a, b):
@@ -229,7 +235,7 @@ def ssim_m(a, b):
     return float(ssim(a, b))
 
 
-def train_and_score(cond, seeds, cams, imgs, sess, img_idx, pc_sky_all, iters, log, holdout=None, save_dir=None):
+def train_and_score(cond, seeds, cams, imgs, sess, img_idx, pc_sky_all, dep_priors, iters, log, holdout=None, save_dir=None):
     n = len(cams)
     held = np.zeros(n, bool)
     if holdout is not None:
@@ -262,6 +268,8 @@ def train_and_score(cond, seeds, cams, imgs, sess, img_idx, pc_sky_all, iters, l
 
     log(f"[{cond}] explicit sky model: {'ON' if env is not None else 'off'}")
     hood_t = torch.tensor(HOOD, device="cuda") if HOOD is not None else None
+    dep_t = [None if d is None else (torch.tensor(d[0], device="cuda"), torch.tensor(d[1], device="cuda")) for d in dep_priors] if DEPTH_W > 0 else None
+    log(f"[{cond}] depth loss: {'ON, weight %.2f, prior trusted up to %.0f m, %d images with a prior' % (DEPTH_W, DEPTH_MAX, sum(d is not None for d in dep_t)) if dep_t is not None else 'off'}")
     keep_t = (~hood_t).float()[None] if hood_t is not None else None
     import resource
 
@@ -293,6 +301,14 @@ def train_and_score(cond, seeds, cams, imgs, sess, img_idx, pc_sky_all, iters, l
                 if hood_t is not None:
                     img_j = img_j * keep_t + g_j * (1 - keep_t)
                 loss = loss + MV_WEIGHT * (img_j - g_j).abs().mean()
+        if dep_t is not None and dep_t[i] is not None:               # depth loss: pin the depth along the viewing ray (forward motion gives no parallax there: photometric loss alone cannot)
+            dd, aa = model.render_depth(cams[i])
+            prior, vmask = dep_t[i]
+            dm = vmask & (aa[0] > 0.3) & (prior > 1.0) & (prior < DEPTH_MAX)
+            if hood_t is not None:
+                dm = dm & ~hood_t
+            if dm.any():
+                loss = loss + DEPTH_W * ((dd[0] - prior).abs() / prior)[dm].mean()
         if env is not None:                                       # smooth sky map; per-image gain small and zero-mean (grid and gain share a global scale)
             loss = loss + 0.02 * env.tv() + 0.1 * (env.log_gain ** 2).mean() + env.log_gain.mean() ** 2
         loss.backward()
@@ -384,6 +400,10 @@ def main() -> None:
     ap.add_argument("--mv-weight", type=float, default=0.3)
     ap.add_argument("--sky-prune", action="store_true")
     ap.add_argument("--aniso-max", type=float, default=0.0)
+    ap.add_argument("--far-other", type=float, default=18.0)
+    ap.add_argument("--depth-weight", type=float, default=0.0)
+    ap.add_argument("--depth-max", type=float, default=30.0)
+    ap.add_argument("--far-building", type=float, default=25.0)
     ap.add_argument("--save-model", type=Path, default=None)
     ap.add_argument("--grad-thresh", type=float, default=5e-4)
     ap.add_argument("--densify-until", type=float, default=0.5)
@@ -393,9 +413,11 @@ def main() -> None:
     ap.add_argument("--save-renders", type=Path, default=None)
     ap.add_argument("--out", type=Path, default=None)
     a = ap.parse_args()
-    global VOXEL, XYZ_LR, SCALE_K, OP_OTHER, SEED_MODE, HOOD, DENSIFY, TIME_OFFSET, THROTTLE_MS, GRAD_THRESH, DENSIFY_UNTIL, SKY_ENV, EVAL_EVERY, MV_WINDOW, MV_WEIGHT, SKY_PRUNE, ANISO_MAX, SAVE_MODEL
+    global VOXEL, XYZ_LR, SCALE_K, OP_OTHER, SEED_MODE, HOOD, DENSIFY, TIME_OFFSET, THROTTLE_MS, GRAD_THRESH, DENSIFY_UNTIL, SKY_ENV, EVAL_EVERY, MV_WINDOW, MV_WEIGHT, SKY_PRUNE, ANISO_MAX, SAVE_MODEL, FAR_OTHER, FAR_BUILDING, DEPTH_W, DEPTH_MAX
     TIME_OFFSET, THROTTLE_MS, GRAD_THRESH, DENSIFY_UNTIL, SKY_ENV = a.time_offset, a.throttle_ms, a.grad_thresh, a.densify_until, a.sky_env
     EVAL_EVERY, MV_WINDOW, MV_WEIGHT, SKY_PRUNE, ANISO_MAX, SAVE_MODEL = a.eval_every, a.mv_window, a.mv_weight, a.sky_prune, a.aniso_max, a.save_model
+    FAR_OTHER, FAR_BUILDING = a.far_other, a.far_building
+    DEPTH_W, DEPTH_MAX = a.depth_weight, a.depth_max
     VOXEL, XYZ_LR, SCALE_K, OP_OTHER, SEED_MODE, DENSIFY = a.voxel, a.xyz_lr, a.scale_k, a.op_other, a.seed_mode, a.densify
     HOOD = np.load(a.hood) if a.hood else None
     repo = a.repo.resolve()
@@ -412,8 +434,8 @@ def main() -> None:
     results = {}
     for cond in a.conditions:
         torch.manual_seed(0)
-        seeds, cams, imgs, sess, img_idx = build_condition_seeds(cond, repo, rig, caches, Z, regions, pc, a.holdout)
-        results[cond] = train_and_score(cond, seeds, cams, imgs, sess, img_idx, pc, a.iters, log, a.holdout, a.save_renders)
+        seeds, cams, imgs, sess, img_idx, dep_priors = build_condition_seeds(cond, repo, rig, caches, Z, regions, pc, a.holdout)
+        results[cond] = train_and_score(cond, seeds, cams, imgs, sess, img_idx, pc, dep_priors, a.iters, log, a.holdout, a.save_renders)
         del imgs, cams, seeds
         torch.cuda.empty_cache()
     if a.out:
