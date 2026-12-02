@@ -59,7 +59,7 @@ def main() -> None:
         names, P, ref, edges, tkf, caches = loader()
         Pb, F = fuse(P, edges)
         base, R, t = aligned(Pb, ref)
-        fused = [f[:, :2] @ R.T + t for f in F]
+        fused, Ru, tu = aligned(F, ref)                 # the fused trajectories get their OWN rigid alignment (using the base transform inflated their error)
         rmse = lambda X: float(np.sqrt(np.mean(np.sum((np.concatenate(X) - np.concatenate(ref)) ** 2, axis=1))))
         print(f"{name}: union XY ATE (one rigid alignment) rigid placement {rmse(base):.1f} m -> fused {rmse(fused):.1f} m", flush=True)
         mu = np.concatenate(ref).mean(0)
@@ -96,7 +96,7 @@ def main() -> None:
         half = 120.0
         for s, b, f in pts:
             Rb = b @ R.T + t
-            Rf = f @ R.T + t
+            Rf = f @ Ru.T + tu
             for (X, off, lab) in [(Rb, -half * 1.05, "before"), (Rf, half * 1.05, "after")]:
                 m = (np.abs(X[:, 0] - centre[0]) < half) & (np.abs(X[:, 1] - centre[1]) < half)
                 ax.scatter(X[m, 0] - centre[0] + off, X[m, 1] - centre[1], s=0.6, color=COL[s % 3], alpha=0.5, label=names[s] if lab == "before" else None, rasterized=True)
