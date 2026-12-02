@@ -31,6 +31,7 @@ import ms_common as mc  # noqa: E402
 from adapters.depth_prior import ImagePriors, anchor_scale  # noqa: E402
 from core.map_optimizer.dense_seeds import build as build_seeds, seeds_from_image, seeds_from_radar  # noqa: E402
 from core.map_optimizer.gaussians import GaussianModel, ssim  # noqa: E402
+from core.map_optimizer.sky_env import SkyEnv  # noqa: E402
 from core.map_optimizer.geometry import CpRig, rasterizer_matrices, undistort_maps  # noqa: E402
 from scipy.spatial.transform import Rotation, Slerp  # noqa: E402
 
@@ -41,6 +42,12 @@ OP_OTHER = 0.7
 SEED_MODE = "dense"                                          # radar: radar seeds only (standard baseline); dense: every valid pixel; hybrid: radar + ground (<= 12 m) + sky + far field (>= 20 m), near coverage from training
 HOOD = None                                                   # [480, 640] bool: the car bonnet (static in all loop images): no seeds, no loss, no scoring
 DENSIFY = False
+GRAD_THRESH = 5e-4                                            # densification threshold on the accumulated screen-space gradient (paper: 5e-4)
+DENSIFY_UNTIL = 0.5                                           # fraction of the iterations during which Gaussians are added
+EVAL_EVERY = 0                                                # log train / held-out PSNR every this many iterations (learning curve)
+SKY_ENV = False                                               # explicit sky model composited behind the Gaussians (core/map_optimizer/sky_env.py)
+THROTTLE_MS = 0.0                                             # idle time after every training step (ms): leaves the GPU free for the desktop that shares it
+TIME_OFFSET = 0.0                                             # seconds added to the image timestamps before the camera pose is interpolated (NTU4DRadLM has no camera-radar time sync)
 XYZ_LR = 0.0     # relative to the 3DGS default (1.0); set by --xyz-lr                                                # centres FROZEN: depth and radar set geometry; photometric loss refines only colour / opacity / scale / rotation
 
 
@@ -57,11 +64,10 @@ def radar_pose_fn(R, p, t):
     return at
 
 
-def cache_priors(ms, pr):
-    """per image: a small dict {depth, valid, sky, road, building} on CPU (uint8 masks)."""
-    """per image: depth, valid, sky, road, building (all masks); anchored scale applied if radar ground-truth not yet known."""
+def cache_priors(ms, pr, names=mc.NAMES):
+    """per image: a small dict {depth, valid, sky, road, building} on CPU (uint8 masks), for the given sessions."""
     out = {}
-    for n in mc.NAMES:
+    for n in names:
         it = np.load(ms / n / "img_t.npy")
         items = []
         for i in range(len(it)):
@@ -70,6 +76,34 @@ def cache_priors(ms, pr):
             items.append({"depth": P.depth.astype(np.float32), "valid": P.valid, "sky": P.sky, "road": P.road, "building": P.building})
         out[n] = items
         print(f"  priors {n}: {len(items)} images", flush=True)
+    return out
+
+
+def load_priors(ms, sessions, rig):
+    """image priors of the given sessions only (one pickle per session: loading the combined cache of all three costs about 2 GB of RAM per process; six parallel processes took a 31 GB machine
+    down on 2026-12-02).  A missing per-session file is made by splitting the combined cache once, or computed."""
+    out, missing = {}, []
+    for n in sessions:
+        f = ms / f"dvs_priors_{n}.pkl"
+        if f.exists():
+            out[n] = pickle.loads(f.read_bytes())
+        else:
+            missing.append(n)
+    if missing:
+        full = ms / "dvs_priors.pkl"
+        if full.exists():
+            allp = pickle.loads(full.read_bytes())
+            for n in allp:
+                (ms / f"dvs_priors_{n}.pkl").write_bytes(pickle.dumps(allp[n]))
+            out.update({n: allp[n] for n in missing})
+            del allp
+        else:
+            pr = ImagePriors(focal_px=rig.K[0, 0])
+            got = cache_priors(ms, pr, missing)
+            for n, v in got.items():
+                (ms / f"dvs_priors_{n}.pkl").write_bytes(pickle.dumps(v))
+            out.update(got)
+            del pr
     return out
 
 
@@ -128,15 +162,15 @@ def build_condition_seeds(cond, repo, rig, caches, Z, regions, pc, holdout=None)
         # cameras for every image; dense seeds only if `use_seeds`
         it = np.load(f"outputs/phase3/ms/{n}/img_t.npy")
         for i, ti in enumerate(it):
-            wc = at(ti) @ np.linalg.inv(rig.C)
+            wc = at(ti + TIME_OFFSET) @ np.linalg.inv(rig.C)
             im = cv2.imread(f"outputs/phase3/ms/{n}/img/{i:05d}.jpg")
             im = cv2.remap(im, mapx, mapy, cv2.INTER_LINEAR)
             wv, full, ctr, tx, ty = rasterizer_matrices(wc, rig.K, rig.size)
             T = lambda a: torch.tensor(a, dtype=torch.float32, device="cuda")
-            cams.append({"world_cam": wc, "world_view": T(wv), "full_proj": T(full), "center": T(ctr), "tanx": float(tx), "tany": float(ty), "W": rig.size[0], "H": rig.size[1]})
+            cams.append({"K": rig.K, "world_cam": wc, "world_view": T(wv), "full_proj": T(full), "center": T(ctr), "tanx": float(tx), "tany": float(ty), "W": rig.size[0], "H": rig.size[1]})
             imgs.append(torch.from_numpy(np.ascontiguousarray(im[..., ::-1])).permute(2, 0, 1).cuda())
             sess.append(n)
-            if not use_seeds:
+            if not use_seeds or SEED_MODE == "radar":                  # the radar-only baseline needs neither image priors nor per-image seeds
                 continue
             # anchor the depth against this image's nearest radar frame (frame index at image time)
             f = int(np.argmin(abs(c["t"] - ti)))
@@ -147,8 +181,6 @@ def build_condition_seeds(cond, repo, rig, caches, Z, regions, pc, holdout=None)
             p0.depth, p0.valid = pc[n][i]["depth"], pc[n][i]["valid"]
             s = anchor_depth_with_radar(p0, rig.K, rig.dist, Rc, Tc, Xf)
             scaled = pc[n][i]
-            # cheaper than copying: adjust depth array in place is risky (shared); do a local shallow copy
-            local = type(scaled)(**{k: getattr(scaled, k) for k in ("depth", "valid", "sky", "road", "building")}) if False else scaled
             class _Pri: pass
             lp = _Pri()
             lp.depth = scaled["depth"] * s
@@ -156,8 +188,6 @@ def build_condition_seeds(cond, repo, rig, caches, Z, regions, pc, holdout=None)
             if HOOD is not None:
                 lp.reject = HOOD
             xi, ci, cli, fpi = seeds_from_image(lp, wc, rig.K, rig.dist, im, max_depth=MAX_DEPTH)
-            if SEED_MODE == "radar":                                                    # standard-method baseline: radar seeds only (cameras and images are still used for training)
-                xi, ci, cli, fpi = xi[:0], ci[:0], cli[:0], fpi[:0]
             if SEED_MODE == "hybrid":
                 dseed = fpi * rig.K[0, 0] / 4.0                                      # seed depth from its footprint (stride 4)
                 kh = (cli == 4) | (dseed >= 20.0) | ((cli == 1) & (dseed <= 12.0))
@@ -208,51 +238,83 @@ def train_and_score(cond, seeds, cams, imgs, sess, iters, log, holdout=None, sav
     if not DENSIFY:
         model.resplit_M = 0                                 # no densification: no resplit
     log(f"[{cond}] seeds {len(seeds.xyz)} (radar {int((seeds.cls == 3).sum())}, building {int((seeds.cls == 2).sum())}, road {int((seeds.cls == 1).sum())}, other {int((seeds.cls == 0).sum())}, sky {int((seeds.cls == 4).sum())}), extent {extent:.0f} m, images {n} (train {len(train)}, held-out {int(held.sum())})")
+    env = SkyEnv(n, cams[0]["K"], (cams[0]["W"], cams[0]["H"])) if SKY_ENV else None
+    env_opt = torch.optim.Adam([{"params": [env.grid], "lr": 0.01}, {"params": [env.log_gain], "lr": 0.002}]) if env is not None else None
+    Rt = [torch.tensor(c["world_cam"][:3, :3], dtype=torch.float32, device="cuda") for c in cams]
+
+    def rendered(i):
+        """Gaussians composited over the sky model (if any): image = C + (1 - alpha) * sky(direction)."""
+        img, radii, screen = model.render(cams[i])
+        if env is not None:
+            img = img + (1.0 - model.render_alpha(cams[i])) * env.colors(Rt[i], i)
+        return img, radii, screen
+
+    log(f"[{cond}] explicit sky model: {'ON' if env is not None else 'off'}")
     hood_t = torch.tensor(HOOD, device="cuda") if HOOD is not None else None
     keep_t = (~hood_t).float()[None] if hood_t is not None else None
+    import resource
+
+    log(f"[{cond}] peak host RAM so far {resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1e6:.1f} GB")
+    d_end = int(DENSIFY_UNTIL * iters)
+    tr_eval = train[:: max(1, len(train) // 12)]
+    ho_eval = np.nonzero(held)[0]
+
+    def mean_psnr(idx):
+        with torch.no_grad():
+            return float(np.mean([psnr(rendered(int(i))[0].clamp(0, 1), imgs[i].float() / 255.0) for i in idx]))
     t0 = time.time()
     rng = np.random.default_rng(0)
     for it in range(1, iters + 1):
         model.update_lr(it, iters)
         i = int(rng.choice(train))
-        img, radii, screen = model.render(cams[i])
+        img, radii, screen = rendered(i)
         g = imgs[i].float() / 255.0
         if hood_t is not None:                                    # bonnet pixels: replaced by the target so neither L1 nor SSIM sees a difference there
             img = img * keep_t + g * (1 - keep_t)
         loss = 0.8 * (img - g).abs().mean() + 0.2 * (1.0 - ssim(img, g))
+        if env is not None:                                       # smooth sky map; per-image gain small and zero-mean (grid and gain share a global scale)
+            loss = loss + 0.02 * env.tv() + 0.1 * (env.log_gain ** 2).mean() + env.log_gain.mean() ** 2
         loss.backward()
         with torch.no_grad():
+            if env_opt is not None:
+                env_opt.step()
+                env_opt.zero_grad(set_to_none=True)
             if DENSIFY:
                 vis = radii > 0
                 model.max_radii[vis] = torch.maximum(model.max_radii[vis], radii[vis].float())
-                if it < iters // 2:
+                if it < d_end:
                     model.accumulate(screen.grad, vis)
             model.opt.step()
             model.opt.zero_grad(set_to_none=True)
-            if DENSIFY and 500 <= it < iters // 2 and it % 100 == 0:
-                model.densify_and_prune()
-            if it % 3000 == 0 and (not DENSIFY or it < iters // 2):
+            if DENSIFY and 500 <= it < d_end and it % 100 == 0:
+                model.densify_and_prune(grad_thresh=GRAD_THRESH)
+            if it % 3000 == 0 and (not DENSIFY or it < d_end):
                 model.reset_opacity()
-    res = {"gaussians": len(model.xyz), "seconds": time.time() - t0}
+        if EVAL_EVERY and it % EVAL_EVERY == 0:
+            log(f"[{cond}] it {it}: Gaussians {len(model.xyz)} | train {mean_psnr(tr_eval):.2f} | held-out {mean_psnr(ho_eval):.2f}")
+        if THROTTLE_MS:
+            torch.cuda.synchronize()
+            time.sleep(THROTTLE_MS / 1000.0)
+    res = {"gaussians": len(model.xyz), "seconds": time.time() - t0, "sky_env": bool(SKY_ENV)}
     with torch.no_grad():
         for s in np.unique(sess):
             if not (held & (sess == s)).any():
                 continue
             ps, ss = [], []
             for i in np.nonzero((sess == s) & held)[0]:
-                img = model.render(cams[i])[0].clamp(0, 1)
+                img = rendered(i)[0].clamp(0, 1)
                 gt = imgs[i].float() / 255.0
                 ps.append(psnr(img, gt))
                 ss.append(ssim_m(img, gt))
             res[str(s)] = {"psnr": float(np.mean(ps)), "ssim": float(np.mean(ss)), "n": len(ps)}
         res["all_psnr"] = float(np.mean([res[str(s)]["psnr"] for s in np.unique(sess) if str(s) in res]))
         tr = train[:: max(1, len(train) // 12)]
-        res["train_views"] = {"psnr": float(np.mean([psnr(model.render(cams[i])[0].clamp(0, 1), imgs[i].float() / 255.0) for i in tr])),
-                              "ssim": float(np.mean([ssim_m(model.render(cams[i])[0].clamp(0, 1), imgs[i].float() / 255.0) for i in tr]))}
+        res["train_views"] = {"psnr": float(np.mean([psnr(rendered(i)[0].clamp(0, 1), imgs[i].float() / 255.0) for i in tr])),
+                              "ssim": float(np.mean([ssim_m(rendered(i)[0].clamp(0, 1), imgs[i].float() / 255.0) for i in tr]))}
         if save_dir is not None:
             save_dir.mkdir(parents=True, exist_ok=True)
             for k, i in enumerate(tr[:4]):
-                row = torch.cat([imgs[i].float() / 255.0, model.render(cams[i])[0].clamp(0, 1)], 2).permute(1, 2, 0).cpu().numpy()
+                row = torch.cat([imgs[i].float() / 255.0, rendered(i)[0].clamp(0, 1)], 2).permute(1, 2, 0).cpu().numpy()
                 cv2.imwrite(str(save_dir / f"{cond}_TRAIN_{k}.jpg"), (row[..., ::-1] * 255).astype(np.uint8))
         mean_img = torch.stack([imgs[i].float() / 255.0 for i in train[::5]]).mean(0)
         res["mean_image_baseline"] = {"psnr": float(np.mean([psnr(mean_img, imgs[i].float() / 255.0) for i in np.nonzero(held)[0]])),
@@ -262,7 +324,7 @@ def train_and_score(cond, seeds, cams, imgs, sess, iters, log, holdout=None, sav
             hi = np.nonzero(held)[0]
             for k in np.linspace(0, len(hi) - 1, 4).astype(int):
                 i = hi[k]
-                img = model.render(cams[i])[0].clamp(0, 1)
+                img = rendered(i)[0].clamp(0, 1)
                 row = torch.cat([imgs[i].float() / 255.0, img], 2).permute(1, 2, 0).cpu().numpy()
                 cv2.imwrite(str(save_dir / f"{cond}_{int(k):04d}.jpg"), (row[..., ::-1] * 255).astype(np.uint8))
     log(f"[{cond}] {json.dumps(res)}")
@@ -280,13 +342,21 @@ def main() -> None:
     ap.add_argument("--seed-mode", default="dense", choices=["dense", "hybrid", "radar"])
     ap.add_argument("--hood", type=Path, default=None)
     ap.add_argument("--densify", action="store_true")
+    ap.add_argument("--time-offset", type=float, default=0.0)
+    ap.add_argument("--throttle-ms", type=float, default=0.0)
+    ap.add_argument("--sky-env", action="store_true")
+    ap.add_argument("--eval-every", type=int, default=0)
+    ap.add_argument("--grad-thresh", type=float, default=5e-4)
+    ap.add_argument("--densify-until", type=float, default=0.5)
     ap.add_argument("--xyz-lr", type=float, default=1.0)
     ap.add_argument("--scale-k", type=float, default=1.0)
     ap.add_argument("--op-other", type=float, default=0.7)
     ap.add_argument("--save-renders", type=Path, default=None)
     ap.add_argument("--out", type=Path, default=None)
     a = ap.parse_args()
-    global VOXEL, XYZ_LR, SCALE_K, OP_OTHER, SEED_MODE, HOOD, DENSIFY
+    global VOXEL, XYZ_LR, SCALE_K, OP_OTHER, SEED_MODE, HOOD, DENSIFY, TIME_OFFSET, THROTTLE_MS, GRAD_THRESH, DENSIFY_UNTIL, SKY_ENV, EVAL_EVERY
+    TIME_OFFSET, THROTTLE_MS, GRAD_THRESH, DENSIFY_UNTIL, SKY_ENV = a.time_offset, a.throttle_ms, a.grad_thresh, a.densify_until, a.sky_env
+    EVAL_EVERY = a.eval_every
     VOXEL, XYZ_LR, SCALE_K, OP_OTHER, SEED_MODE, DENSIFY = a.voxel, a.xyz_lr, a.scale_k, a.op_other, a.seed_mode, a.densify
     HOOD = np.load(a.hood) if a.hood else None
     repo = a.repo.resolve()
@@ -294,15 +364,11 @@ def main() -> None:
     Z = np.load(a.ms / "poses.npz")
     regions = json.loads((a.ms / "region.json").read_text())["sessions"]
     caches = {n: mc.load_cache(repo, n) for n in mc.NAMES}
-    pkl = a.ms / "dvs_priors.pkl"
-    if pkl.exists():
-        pc = pickle.loads(pkl.read_bytes())
-        print(f"image priors loaded from {pkl}", flush=True)
-    else:
-        pr = ImagePriors(focal_px=rig.K[0, 0])
-        pc = cache_priors(a.ms, pr)
-        pkl.write_bytes(pickle.dumps(pc))
-        del pr
+    needed = set()
+    for cond in a.conditions:
+        needed |= {cond.split("-", 1)[1]} if cond.startswith(("single-", "gt-")) else set(mc.NAMES)
+    pc = {} if a.seed_mode == "radar" else load_priors(a.ms, sorted(needed), rig)
+    print(f"image priors for {sorted(pc)} ({'none needed in radar mode' if a.seed_mode == 'radar' else 'loaded'})", flush=True)
     log = lambda s: print(s, flush=True)
     results = {}
     for cond in a.conditions:

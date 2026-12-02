@@ -284,6 +284,17 @@ class GaussianModel:
                                               scales=torch.exp(self.scaling), rotations=F.normalize(self.rotation), cov3D_precomp=None)
         return img, radii, screen
 
+    @torch.no_grad()
+    def render_alpha(self, cam):
+        """[1, H, W] accumulated opacity of the Gaussians at every pixel (1 - transmittance): white colours on a black background."""
+        from diff_gaussian_rasterization import GaussianRasterizationSettings, GaussianRasterizer
+
+        sett = GaussianRasterizationSettings(image_height=cam["H"], image_width=cam["W"], tanfovx=cam["tanx"], tanfovy=cam["tany"], bg=torch.zeros(3, device=self.device), scale_modifier=1.0,
+                                             viewmatrix=cam["world_view"], projmatrix=cam["full_proj"], sh_degree=0, campos=cam["center"], prefiltered=False, debug=False)
+        img, _ = GaussianRasterizer(sett)(means3D=self.xyz, means2D=torch.zeros_like(self.xyz), shs=None, colors_precomp=torch.ones(len(self.xyz), 3, device=self.device),
+                                          opacities=torch.sigmoid(self.opacity), scales=torch.exp(self.scaling), rotations=F.normalize(self.rotation), cov3D_precomp=None)
+        return img[:1]
+
     def centres(self, min_opacity=0.05):
         m = torch.sigmoid(self.opacity).squeeze() > min_opacity
         return self.xyz[m].detach().cpu().numpy()
