@@ -44,6 +44,8 @@ HOOD = None                                                   # [480, 640] bool:
 DENSIFY = False
 GRAD_THRESH = 5e-4                                            # densification threshold on the accumulated screen-space gradient (paper: 5e-4)
 DENSIFY_UNTIL = 0.5                                           # fraction of the iterations during which Gaussians are added
+MV_WINDOW = 0                                                 # multi-view overlap regularisation (Super4DR IV-D, own simpler variant): for every training step, also render two neighbouring images (|i - j| <= MV_WINDOW frames) and add their L1 to the loss, so Gaussians must render consistently across views (reduces overfitting of high-density maps)
+MV_WEIGHT = 0.3
 EVAL_EVERY = 0                                                # log train / held-out PSNR every this many iterations (learning curve)
 SKY_ENV = False                                               # explicit sky model composited behind the Gaussians (core/map_optimizer/sky_env.py)
 THROTTLE_MS = 0.0                                             # idle time after every training step (ms): leaves the GPU free for the desktop that shares it
@@ -278,6 +280,16 @@ def train_and_score(cond, seeds, cams, imgs, sess, iters, log, holdout=None, sav
         if hood_t is not None:                                    # bonnet pixels: replaced by the target so neither L1 nor SSIM sees a difference there
             img = img * keep_t + g * (1 - keep_t)
         loss = 0.8 * (img - g).abs().mean() + 0.2 * (1.0 - ssim(img, g))
+        if MV_WINDOW > 0:                                          # pick a nearby training image (same session, within MV_WINDOW frames of i, not itself) and add its L1 as a consistency term
+            same = np.nonzero((sess == sess[i]) & (np.abs(np.arange(n) - i) <= MV_WINDOW) & (np.arange(n) != i))[0]
+            same = np.intersect1d(same, train)
+            if len(same):
+                j = int(rng.choice(same))
+                img_j, _, _ = rendered(j)
+                g_j = imgs[j].float() / 255.0
+                if hood_t is not None:
+                    img_j = img_j * keep_t + g_j * (1 - keep_t)
+                loss = loss + MV_WEIGHT * (img_j - g_j).abs().mean()
         if env is not None:                                       # smooth sky map; per-image gain small and zero-mean (grid and gain share a global scale)
             loss = loss + 0.02 * env.tv() + 0.1 * (env.log_gain ** 2).mean() + env.log_gain.mean() ** 2
         loss.backward()
@@ -352,6 +364,8 @@ def main() -> None:
     ap.add_argument("--throttle-ms", type=float, default=0.0)
     ap.add_argument("--sky-env", action="store_true")
     ap.add_argument("--eval-every", type=int, default=0)
+    ap.add_argument("--mv-window", type=int, default=0)
+    ap.add_argument("--mv-weight", type=float, default=0.3)
     ap.add_argument("--grad-thresh", type=float, default=5e-4)
     ap.add_argument("--densify-until", type=float, default=0.5)
     ap.add_argument("--xyz-lr", type=float, default=1.0)
@@ -360,9 +374,9 @@ def main() -> None:
     ap.add_argument("--save-renders", type=Path, default=None)
     ap.add_argument("--out", type=Path, default=None)
     a = ap.parse_args()
-    global VOXEL, XYZ_LR, SCALE_K, OP_OTHER, SEED_MODE, HOOD, DENSIFY, TIME_OFFSET, THROTTLE_MS, GRAD_THRESH, DENSIFY_UNTIL, SKY_ENV, EVAL_EVERY
+    global VOXEL, XYZ_LR, SCALE_K, OP_OTHER, SEED_MODE, HOOD, DENSIFY, TIME_OFFSET, THROTTLE_MS, GRAD_THRESH, DENSIFY_UNTIL, SKY_ENV, EVAL_EVERY, MV_WINDOW, MV_WEIGHT
     TIME_OFFSET, THROTTLE_MS, GRAD_THRESH, DENSIFY_UNTIL, SKY_ENV = a.time_offset, a.throttle_ms, a.grad_thresh, a.densify_until, a.sky_env
-    EVAL_EVERY = a.eval_every
+    EVAL_EVERY, MV_WINDOW, MV_WEIGHT = a.eval_every, a.mv_window, a.mv_weight
     VOXEL, XYZ_LR, SCALE_K, OP_OTHER, SEED_MODE, DENSIFY = a.voxel, a.xyz_lr, a.scale_k, a.op_other, a.seed_mode, a.densify
     HOOD = np.load(a.hood) if a.hood else None
     repo = a.repo.resolve()
