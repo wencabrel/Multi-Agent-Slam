@@ -46,6 +46,9 @@ GRAD_THRESH = 5e-4                                            # densification th
 DENSIFY_UNTIL = 0.5                                           # fraction of the iterations during which Gaussians are added
 MV_WINDOW = 0                                                 # multi-view overlap regularisation (Super4DR IV-D, own simpler variant): for every training step, also render two neighbouring images (|i - j| <= MV_WINDOW frames) and add their L1 to the loss, so Gaussians must render consistently across views (reduces overfitting of high-density maps)
 MV_WEIGHT = 0.3
+ANISO_MAX = 0.0                                               # hard limit on the ratio between the longest and the shortest Gaussian axis (0 = off): stops needle-like Gaussians stretched along viewing rays (streaks, radial fans)
+SAVE_MODEL = None                                             # path: dump the trained Gaussians (+ sky map) for offline analysis
+SKY_PRUNE = False                                             # Super4DR sky-floater decoupling: at the end of densification, prune Gaussians that project into the sky mask across many views
 EVAL_EVERY = 0                                                # log train / held-out PSNR every this many iterations (learning curve)
 SKY_ENV = False                                               # explicit sky model composited behind the Gaussians (core/map_optimizer/sky_env.py)
 THROTTLE_MS = 0.0                                             # idle time after every training step (ms): leaves the GPU free for the desktop that shares it
@@ -126,7 +129,7 @@ def build_condition_seeds(cond, repo, rig, caches, Z, regions, pc, holdout=None)
     mapx, mapy = undistort_maps(rig.K, rig.dist, rig.size)
     Rc, Tc = rig.C[:3, :3], rig.C[:3, 3]
     xyz_all, rgb_all, cls_all, fp_all = [], [], [], []
-    cams, imgs, sess = [], [], []
+    cams, imgs, sess, img_idx = [], [], [], []
     for n in sessions:
         tk, P0 = Z[f"t_{n}"], Z[f"P0_{n}"]
         c = caches[n]
@@ -171,7 +174,7 @@ def build_condition_seeds(cond, repo, rig, caches, Z, regions, pc, holdout=None)
             T = lambda a: torch.tensor(a, dtype=torch.float32, device="cuda")
             cams.append({"K": rig.K, "world_cam": wc, "world_view": T(wv), "full_proj": T(full), "center": T(ctr), "tanx": float(tx), "tany": float(ty), "W": rig.size[0], "H": rig.size[1]})
             imgs.append(torch.from_numpy(np.ascontiguousarray(im[..., ::-1])).permute(2, 0, 1).cuda())
-            sess.append(n)
+            sess.append(n); img_idx.append(i)
             if not use_seeds or SEED_MODE == "radar":                  # radar-only: no image priors needed (radar seeds are already added above)
                 continue
             if pc.get(n) is None:                                        # safety: if priors weren't loaded for this session we can't seed from images
@@ -209,7 +212,7 @@ def build_condition_seeds(cond, repo, rig, caches, Z, regions, pc, holdout=None)
     cls = np.concatenate(cls_all)
     fp = np.concatenate(fp_all)
     seeds = build_seeds(xyz, rgb, cls, fp, voxel=VOXEL, scale_k=SCALE_K, op_img=OP_OTHER)
-    return seeds, cams, imgs, np.array(sess)
+    return seeds, cams, imgs, np.array(sess), np.array(img_idx)
 
 
 def psnr(a, b):
@@ -226,7 +229,7 @@ def ssim_m(a, b):
     return float(ssim(a, b))
 
 
-def train_and_score(cond, seeds, cams, imgs, sess, iters, log, holdout=None, save_dir=None):
+def train_and_score(cond, seeds, cams, imgs, sess, img_idx, pc_sky_all, iters, log, holdout=None, save_dir=None):
     n = len(cams)
     held = np.zeros(n, bool)
     if holdout is not None:
@@ -304,16 +307,29 @@ def train_and_score(cond, seeds, cams, imgs, sess, iters, log, holdout=None, sav
                     model.accumulate(screen.grad, vis)
             model.opt.step()
             model.opt.zero_grad(set_to_none=True)
+            if ANISO_MAX > 0:
+                model.limit_anisotropy(ANISO_MAX)
             if DENSIFY and 500 <= it < d_end and it % 100 == 0:
                 model.densify_and_prune(grad_thresh=GRAD_THRESH)
+            if SKY_PRUNE and it == d_end and env is not None:                          # once, at the end of densification, before the sky model stabilises alone
+                tj = [int(j) for j in train]                                             # TRAINING cameras only: the masks of held-out images must not shape the map
+                sky_masks = torch.stack([torch.tensor(pc_sky_all[sess[j]][img_idx[j]]["sky"], dtype=torch.bool, device="cuda") for j in tj])
+                cams_data = [(cams[j]["world_view"], cams[j]["K"], cams[j]["W"], cams[j]["H"]) for j in tj]
+                n_drop = model.prune_sky_floaters(cams_data, sky_masks, min_views=3, sky_hit_ratio=0.6)
+                log(f"[{cond}] sky-floater prune at it {it}: dropped {n_drop} Gaussians (now {len(model.xyz)})")
+                del sky_masks
             if it % 3000 == 0 and (not DENSIFY or it < d_end):
                 model.reset_opacity()
         if EVAL_EVERY and it % EVAL_EVERY == 0:
-            log(f"[{cond}] it {it}: Gaussians {len(model.xyz)} | train {mean_psnr(tr_eval):.2f} | held-out {mean_psnr(ho_eval):.2f}")
+            at_limit = float(((model.scaling.max(1).values - model.scaling.min(1).values) >= float(np.log(ANISO_MAX)) - 1e-3).float().mean()) if ANISO_MAX > 0 else float("nan")
+            log(f"[{cond}] it {it}: Gaussians {len(model.xyz)} | train {mean_psnr(tr_eval):.2f} | held-out {mean_psnr(ho_eval):.2f} | at anisotropy limit {100 * at_limit:.0f}%")
         if THROTTLE_MS:
             torch.cuda.synchronize()
             time.sleep(THROTTLE_MS / 1000.0)
     res = {"gaussians": len(model.xyz), "seconds": time.time() - t0, "sky_env": bool(SKY_ENV)}
+    res["aniso_max"] = ANISO_MAX
+    if SAVE_MODEL is not None:
+        np.savez_compressed(SAVE_MODEL, xyz=model.xyz.detach().cpu().numpy(), f_dc=model.f_dc.detach().cpu().numpy(), opacity=model.opacity.detach().cpu().numpy(), scaling=model.scaling.detach().cpu().numpy(), rotation=model.rotation.detach().cpu().numpy(), sky=(env.grid.detach().cpu().numpy() if env is not None else np.zeros(1)))
     with torch.no_grad():
         for s in np.unique(sess):
             if not (held & (sess == s)).any():
@@ -366,6 +382,9 @@ def main() -> None:
     ap.add_argument("--eval-every", type=int, default=0)
     ap.add_argument("--mv-window", type=int, default=0)
     ap.add_argument("--mv-weight", type=float, default=0.3)
+    ap.add_argument("--sky-prune", action="store_true")
+    ap.add_argument("--aniso-max", type=float, default=0.0)
+    ap.add_argument("--save-model", type=Path, default=None)
     ap.add_argument("--grad-thresh", type=float, default=5e-4)
     ap.add_argument("--densify-until", type=float, default=0.5)
     ap.add_argument("--xyz-lr", type=float, default=1.0)
@@ -374,9 +393,9 @@ def main() -> None:
     ap.add_argument("--save-renders", type=Path, default=None)
     ap.add_argument("--out", type=Path, default=None)
     a = ap.parse_args()
-    global VOXEL, XYZ_LR, SCALE_K, OP_OTHER, SEED_MODE, HOOD, DENSIFY, TIME_OFFSET, THROTTLE_MS, GRAD_THRESH, DENSIFY_UNTIL, SKY_ENV, EVAL_EVERY, MV_WINDOW, MV_WEIGHT
+    global VOXEL, XYZ_LR, SCALE_K, OP_OTHER, SEED_MODE, HOOD, DENSIFY, TIME_OFFSET, THROTTLE_MS, GRAD_THRESH, DENSIFY_UNTIL, SKY_ENV, EVAL_EVERY, MV_WINDOW, MV_WEIGHT, SKY_PRUNE, ANISO_MAX, SAVE_MODEL
     TIME_OFFSET, THROTTLE_MS, GRAD_THRESH, DENSIFY_UNTIL, SKY_ENV = a.time_offset, a.throttle_ms, a.grad_thresh, a.densify_until, a.sky_env
-    EVAL_EVERY, MV_WINDOW, MV_WEIGHT = a.eval_every, a.mv_window, a.mv_weight
+    EVAL_EVERY, MV_WINDOW, MV_WEIGHT, SKY_PRUNE, ANISO_MAX, SAVE_MODEL = a.eval_every, a.mv_window, a.mv_weight, a.sky_prune, a.aniso_max, a.save_model
     VOXEL, XYZ_LR, SCALE_K, OP_OTHER, SEED_MODE, DENSIFY = a.voxel, a.xyz_lr, a.scale_k, a.op_other, a.seed_mode, a.densify
     HOOD = np.load(a.hood) if a.hood else None
     repo = a.repo.resolve()
@@ -393,8 +412,8 @@ def main() -> None:
     results = {}
     for cond in a.conditions:
         torch.manual_seed(0)
-        seeds, cams, imgs, sess = build_condition_seeds(cond, repo, rig, caches, Z, regions, pc, a.holdout)
-        results[cond] = train_and_score(cond, seeds, cams, imgs, sess, a.iters, log, a.holdout, a.save_renders)
+        seeds, cams, imgs, sess, img_idx = build_condition_seeds(cond, repo, rig, caches, Z, regions, pc, a.holdout)
+        results[cond] = train_and_score(cond, seeds, cams, imgs, sess, img_idx, pc, a.iters, log, a.holdout, a.save_renders)
         del imgs, cams, seeds
         torch.cuda.empty_cache()
     if a.out:

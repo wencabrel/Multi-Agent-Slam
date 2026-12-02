@@ -243,6 +243,48 @@ class GaussianModel:
             self._reset_stats()
         return int(drop.sum())
 
+    @torch.no_grad()
+    def prune_sky_floaters(self, cams_data, sky_masks, min_views: int = 3, sky_hit_ratio: float = 0.7):
+        """Super4DR sky-floater decoupling (own compact variant).
+
+        For each Gaussian, project its centre into each camera.  If it falls inside the sky mask of that view, count it as a "sky hit"; if it falls inside the image at all (whatever class), count it as "seen".
+        A Gaussian is a sky floater when it is seen by at least `min_views` cameras AND the majority of those views (>= sky_hit_ratio of the hits) call it sky.  These Gaussians are pruned.
+
+        cams_data: list of (world_view [4,4], K [3,3], W, H) tuples.  sky_masks: [N, H, W] bool torch tensor on the device.
+        -> number of Gaussians pruned.
+        """
+        xyz = self.xyz.detach()
+        N = len(cams_data)
+        seen = torch.zeros(len(xyz), dtype=torch.int32, device=self.device)
+        in_sky = torch.zeros(len(xyz), dtype=torch.int32, device=self.device)
+        for (wv, K, W, H), msk in zip(cams_data, sky_masks):
+            # world_view in the rasterizer convention is w2c^T (we store it that way); recover w2c then project
+            w2c = wv.T                                                   # [4,4]
+            Xc = xyz @ w2c[:3, :3].T + w2c[:3, 3]                        # [N, 3] in the camera frame
+            z = Xc[:, 2]
+            u = Xc[:, 0] / z.clamp_min(1e-3) * float(K[0, 0]) + float(K[0, 2])
+            v = Xc[:, 1] / z.clamp_min(1e-3) * float(K[1, 1]) + float(K[1, 2])
+            in_frame = (z > 1.0) & (u >= 0) & (u < W - 1) & (v >= 0) & (v < H - 1)
+            seen += in_frame.int()
+            if in_frame.any():
+                ui = u[in_frame].long().clamp(0, W - 1)
+                vi = v[in_frame].long().clamp(0, H - 1)
+                sky_hit = msk[vi, ui]
+                idx = torch.nonzero(in_frame).squeeze(1)
+                in_sky[idx] += sky_hit.int()
+        drop = (seen >= min_views) & (in_sky >= (sky_hit_ratio * seen.float()).round().int())
+        if drop.any():
+            self._prune_opt(~drop)
+            self._reset_stats()
+        return int(drop.sum())
+
+    @torch.no_grad()
+    def limit_anisotropy(self, max_ratio: float) -> None:
+        """Hard limit: the longest axis of every Gaussian is at most max_ratio times its shortest axis (the short axes are raised; the longest is untouched).  Needle-like Gaussians stretched along a
+        viewing ray fit one view and smear in every other: streaks and radial fans in the renders of novel views."""
+        floor = self.scaling.max(1, keepdim=True).values - float(np.log(max_ratio))
+        self.scaling.copy_(torch.maximum(self.scaling, floor))
+
     def prune_isolated(self, k=8, tau_d=0.6, tau_s=0.4):
         """the paper's neighbourhood-based pruning (Sec. IV-C2): drop a Gaussian when its mean distance to its k nearest neighbours exceeds tau_d AND its scale exceeds tau_s."""
         from scipy.spatial import cKDTree
