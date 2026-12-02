@@ -152,6 +152,7 @@ def main() -> None:
     ap.add_argument("--keep", type=float, default=0.25, help="fraction of the map points kept for initialisation (paper: 25 %)")
     ap.add_argument("--gt-voxel", type=float, default=0.1)
     ap.add_argument("--time-offset", type=float, default=0.0, help="seconds added to the image timestamps")
+    ap.add_argument("--train-stride", type=int, default=1, help="keep every k-th training image (the held-out views stay the same): sensitivity of the map to the spacing of the training views")
     ap.add_argument("--no-densify", action="store_true")
     ap.add_argument("--ground", type=Path, default=None, help="ground_points.npz (stage 2a): depth-assisted ground completion points added to the radar map")
     ap.add_argument("--power-init", action="store_true", help="initialise opacity from radar power (physical prior)")
@@ -191,6 +192,7 @@ def main() -> None:
     n = len(cams)
     test = np.arange(n)[::8]
     train = np.setdiff1d(np.arange(n), test)
+    train = train[:: a.train_stride]
     print(f"cameras {n} (train {len(train)}, test {len(test)}), images undistorted ({time.time() - t0:.0f}s)", flush=True)
     res.update(radar_points=len(pts), cameras=n)
 

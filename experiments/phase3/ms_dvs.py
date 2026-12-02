@@ -38,7 +38,7 @@ VOXEL = 0.15
 MAX_DEPTH = 25.0
 SCALE_K = 1.0
 OP_OTHER = 0.7
-SEED_MODE = "dense"                                          # dense: every valid pixel; hybrid: radar + ground (<= 12 m) + sky + far field (>= 20 m), near coverage from training
+SEED_MODE = "dense"                                          # radar: radar seeds only (standard baseline); dense: every valid pixel; hybrid: radar + ground (<= 12 m) + sky + far field (>= 20 m), near coverage from training
 HOOD = None                                                   # [480, 640] bool: the car bonnet (static in all loop images): no seeds, no loss, no scoring
 DENSIFY = False
 XYZ_LR = 0.0     # relative to the 3DGS default (1.0); set by --xyz-lr                                                # centres FROZEN: depth and radar set geometry; photometric loss refines only colour / opacity / scale / rotation
@@ -86,7 +86,7 @@ def anchor_depth_with_radar(prior, K, dist, Rc, Tc, pts_frame, max_range=25.0):
 
 def build_condition_seeds(cond, repo, rig, caches, Z, regions, pc, holdout=None):
     """build seeds, cameras and images for a condition.  Held-out session contributes CAMERAS (for scoring) but no seeds."""
-    sessions = [cond.split("-", 1)[1]] if cond.startswith("single-") else list(mc.NAMES)
+    sessions = [cond.split("-", 1)[1]] if cond.startswith(("single-", "gt-")) else list(mc.NAMES)
     mapx, mapy = undistort_maps(rig.K, rig.dist, rig.size)
     Rc, Tc = rig.C[:3, :3], rig.C[:3, 3]
     xyz_all, rgb_all, cls_all, fp_all = [], [], [], []
@@ -98,6 +98,13 @@ def build_condition_seeds(cond, repo, rig, caches, Z, regions, pc, holdout=None)
             R_, p_ = mc.frame_poses(c, tk, P0, Z[f"PB_{n}"], None)
         elif cond == "fused":
             R_, p_ = mc.frame_poses(c, tk, P0, Z[f"F_{n}"], Z[f"C_{n}"])
+        elif cond.startswith("gt-"):                              # ground-truth poses (gt_odom) of this session at the radar frame times (frames outside the ground truth keep the odometry pose)
+            grig = CpRig(repo, n)
+            R_, p_ = c["R"].astype(float).copy(), c["p"].astype(float).copy()
+            for f_, tt in enumerate(c["t"]):
+                W_ = grig.world_radar(tt)
+                if W_ is not None:
+                    R_[f_], p_[f_] = W_[:3, :3], W_[:3, 3]
         else:
             R_, p_ = c["R"].astype(float), c["p"].astype(float)
         at = radar_pose_fn(R_, p_, c["t"])
@@ -149,6 +156,8 @@ def build_condition_seeds(cond, repo, rig, caches, Z, regions, pc, holdout=None)
             if HOOD is not None:
                 lp.reject = HOOD
             xi, ci, cli, fpi = seeds_from_image(lp, wc, rig.K, rig.dist, im, max_depth=MAX_DEPTH)
+            if SEED_MODE == "radar":                                                    # standard-method baseline: radar seeds only (cameras and images are still used for training)
+                xi, ci, cli, fpi = xi[:0], ci[:0], cli[:0], fpi[:0]
             if SEED_MODE == "hybrid":
                 dseed = fpi * rig.K[0, 0] / 4.0                                      # seed depth from its footprint (stride 4)
                 kh = (cli == 4) | (dseed >= 20.0) | ((cli == 1) & (dseed <= 12.0))
@@ -268,7 +277,7 @@ def main() -> None:
     ap.add_argument("--iters", type=int, default=8000)
     ap.add_argument("--holdout", default=None)
     ap.add_argument("--voxel", type=float, default=0.15)
-    ap.add_argument("--seed-mode", default="dense", choices=["dense", "hybrid"])
+    ap.add_argument("--seed-mode", default="dense", choices=["dense", "hybrid", "radar"])
     ap.add_argument("--hood", type=Path, default=None)
     ap.add_argument("--densify", action="store_true")
     ap.add_argument("--xyz-lr", type=float, default=1.0)

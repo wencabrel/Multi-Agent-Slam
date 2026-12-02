@@ -27,9 +27,9 @@ def _kv(path):
 class CpRig:
     """gt poses interpolated in time (SLERP + linear) and the radar / camera extrinsics."""
 
-    def __init__(self, repo):
+    def __init__(self, repo, traj="cp"):
         repo = Path(repo)
-        d = np.loadtxt(repo / "data/ntu4dradlm/cp/gt_odom.txt")
+        d = np.loadtxt(repo / "data/ntu4dradlm" / traj / "gt_odom.txt")
         self.t_gt, self.p_gt, self.q_gt = d[:, 0], d[:, 1:4], d[:, 4:8]          # tx ty tz qx qy qz qw
         self.slerp = Slerp(self.t_gt, Rotation.from_quat(self.q_gt))
         cal = repo / "data/ntu4dradlm/calib"
