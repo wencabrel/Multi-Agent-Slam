@@ -22,29 +22,43 @@ from core.map_optimizer.gaussians import C0, GaussianModel, ssim
 from core.map_optimizer.geometry import CpRig, fscore_cd_mhd, rasterizer_matrices, undistort_maps
 
 
-def voxel_down(p: np.ndarray, v: float) -> np.ndarray:
-    k = np.floor(p / v).astype(np.int64)
+def voxel_down(p: np.ndarray, v: float, score: np.ndarray | None = None) -> np.ndarray:
+    """voxel-downsample p (take one representative per voxel of size v).  If `score` is given, keep the point with the highest score in each voxel (used to keep the strongest radar return per voxel)."""
+    k = np.floor(p[:, :3] / v).astype(np.int64)
     k -= k.min(0)
     key = (k[:, 0] * (k[:, 1].max() + 1) + k[:, 1]) * (k[:, 2].max() + 1) + k[:, 2]
-    _, idx = np.unique(key, return_index=True)
-    return p[idx]
+    if score is None:
+        _, idx = np.unique(key, return_index=True)
+        return p[idx]
+    order = np.argsort(-score, kind="stable")
+    _, idx = np.unique(key[order], return_index=True)
+    return p[order[idx]]
 
 
 def radar_map(rig, cp, voxel, rmin=0.0, rmax=1e9):
-    """accumulate the radar frames with the ground-truth poses, keeping returns with rmin <= range <= rmax (accuracy degrades with range: per-frame median distance to the LiDAR map 0.11 m at
-    3-10 m, 0.42 m at 30-40 m), then voxel-downsample."""
+    """accumulate the radar frames with the ground-truth poses, keeping returns with rmin <= range <= rmax, voxel-downsample keeping the HIGHEST-POWER return per voxel.  -> (xyz [N, 3], power [N] dB)."""
     z = np.load(cp / "radar.npz")
     pts, off, t = z["pts"], z["off"], z["t"]
-    out = []
+    out, pw = [], []
     for f in range(len(t)):
         P = rig.world_radar(t[f])
         if P is None:
             continue
-        X = pts[off[f] : off[f + 1], :3].astype(np.float64)
-        r = np.linalg.norm(X, axis=1)
+        X = pts[off[f] : off[f + 1], :].astype(np.float64)                # [n, 5]: xyz, Doppler, Power
+        r = np.linalg.norm(X[:, :3], axis=1)
         X = X[(r >= rmin) & (r <= rmax)]
-        out.append(X @ P[:3, :3].T + P[:3, 3])
-    return voxel_down(np.concatenate(out), voxel)
+        out.append(X[:, :3] @ P[:3, :3].T + P[:3, 3])
+        pw.append(X[:, 4])
+    XYZ = np.concatenate(out)
+    PW = np.concatenate(pw)
+    k = voxel_down(XYZ, voxel, score=PW)                                  # indices of kept rows (highest power per voxel)
+    # recover indices through the same voxel_down logic: the implementation returns rows, not indices; redo with indices
+    kk = np.floor(XYZ[:, :3] / voxel).astype(np.int64); kk -= kk.min(0)
+    key = (kk[:, 0] * (kk[:, 1].max() + 1) + kk[:, 1]) * (kk[:, 2].max() + 1) + kk[:, 2]
+    order = np.argsort(-PW, kind="stable")
+    _, idx = np.unique(key[order], return_index=True)
+    sel = order[idx]
+    return XYZ[sel], PW[sel]
 
 
 def lidar_map(rig, cp, voxel):
@@ -140,6 +154,9 @@ def main() -> None:
     ap.add_argument("--time-offset", type=float, default=0.0, help="seconds added to the image timestamps")
     ap.add_argument("--no-densify", action="store_true")
     ap.add_argument("--ground", type=Path, default=None, help="ground_points.npz (stage 2a): depth-assisted ground completion points added to the radar map")
+    ap.add_argument("--power-init", action="store_true", help="initialise opacity from radar power (physical prior)")
+    ap.add_argument("--support-radius", type=float, default=0.0, help="prune Gaussians farther than this (m) from every seed point (radar + ground), every 500 iterations")
+    ap.add_argument("--nbr-prune", action="store_true", help="the paper's neighbourhood-based pruning every 500 iterations")
     ap.add_argument("--interp", action="store_true", help="geometry-aware interpolation densification every 500 iterations from 1000 to iters/2")
     ap.add_argument("--freeze-xyz", action="store_true", help="Gaussian centres are not optimised (isolates what colour / opacity alone say about the radar points)")
     ap.add_argument("--rmin", type=float, default=0.0)
@@ -154,14 +171,19 @@ def main() -> None:
     res = {"iters": a.iters}
     t0 = time.time()
 
-    pts = radar_map(rig, a.cp, a.voxel, a.rmin, a.rmax)
+    pts, power = radar_map(rig, a.cp, a.voxel, a.rmin, a.rmax)
     if a.keep < 1:
-        pts = pts[rng.random(len(pts)) < a.keep]
-    print(f"radar map: {len(pts)} points after voxel {a.voxel} m and keeping {a.keep:.0%} ({time.time() - t0:.0f}s)", flush=True)
+        k = rng.random(len(pts)) < a.keep
+        pts, power = pts[k], power[k]
+    print(f"radar map: {len(pts)} points after voxel {a.voxel} m and keeping {a.keep:.0%}, power median {np.median(power):.1f} dB, p90 {np.percentile(power, 90):.1f} dB ({time.time() - t0:.0f}s)", flush=True)
     ground_rgb = None
+    n_radar = len(pts)
     if a.ground is not None:
         g = np.load(a.ground)
         pts = np.concatenate([pts, g["xyz"].astype(np.float64)])
+        # ground points carry a nominal "high" power = radar's p75 (they are confident, from aligned planes)
+        g_power = np.full(len(g["xyz"]), np.percentile(power, 75), dtype=np.float32)
+        power = np.concatenate([power, g_power])
         ground_rgb = g["rgb"]
         res["ground_points"] = len(g["xyz"])
         print(f"+ {len(g['xyz'])} ground-completion points -> {len(pts)} map points", flush=True)
@@ -189,9 +211,19 @@ def main() -> None:
     print(f"colour init: {100 * seen:.0f}% of points seen by a sampled camera", flush=True)
     cc = np.array([c["world_cam"][:3, 3] for c in cams])
     extent = float(1.1 * np.linalg.norm(cc - cc.mean(0), axis=1).max())
-    model = GaussianModel(pts, col, extent, dev)
+    # power -> initial opacity: map [p10, p90] of power to opacity [0.05, 0.6] (monotonic, bounded).  High-SNR radar returns start more opaque, so the gradient has less reason to move them.
+    p10, p90 = float(np.percentile(power, 10)), float(np.percentile(power, 90))
+    op0 = 0.05 + 0.55 * np.clip((power - p10) / max(p90 - p10, 1e-6), 0, 1).astype(np.float32) if a.power_init else None
+    if op0 is not None:
+        print(f"power-driven opacity init: 0.05 (p10 {p10:.1f} dB) -> 0.60 (p90 {p90:.1f} dB), median {float(np.median(op0)):.2f}", flush=True)
+    model = GaussianModel(pts, col, extent, dev, init_opacity=op0)
     print(f"scene extent {extent:.1f} m, {len(model.xyz)} Gaussians", flush=True)
 
+    support_tree = None
+    if a.support_radius > 0:
+        from scipy.spatial import cKDTree
+
+        support_tree = cKDTree(pts)
     dens_end = 0 if a.no_densify else a.iters // 2
     if a.freeze_xyz:
         model.xyz_lr0 = model.xyz_lr1 = 0.0
@@ -215,6 +247,11 @@ def main() -> None:
                 model.reset_opacity()
             if a.interp and 1000 <= it < a.iters // 2 and it % 500 == 0:
                 model.interpolate()
+            if it >= 500 and it % 500 == 0 and it <= int(0.9 * a.iters):
+                if support_tree is not None:
+                    model.prune_unsupported(support_tree, a.support_radius)
+                if a.nbr_prune:
+                    model.prune_isolated()
         if it % 500 == 0 or it == a.iters:
             print(f"it {it}: loss {float(loss):.4f}, Gaussians {len(model.xyz)}, {time.time() - t0:.0f}s", flush=True)
 

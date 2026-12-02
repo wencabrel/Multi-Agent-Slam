@@ -51,7 +51,8 @@ def ssim(a, b, size=11):
 
 
 class GaussianModel:
-    def __init__(self, xyz: np.ndarray, rgb: np.ndarray, extent: float, device="cuda"):
+    def __init__(self, xyz: np.ndarray, rgb: np.ndarray, extent: float, device="cuda", init_opacity: np.ndarray | None = None):
+        """init_opacity: [N] float in (0, 1), per-Gaussian initial opacity (from a physical prior, e.g. radar power).  If None, all 0.1 (3DGS default)."""
         from simple_knn._C import distCUDA2
 
         self.device, self.extent = device, extent
@@ -63,7 +64,15 @@ class GaussianModel:
         rot = torch.zeros(len(p), 4, device=device)
         rot[:, 0] = 1
         self.rotation = rot.requires_grad_(True)
-        self.opacity = inv_sigmoid(0.1 * torch.ones(len(p), 1, device=device)).requires_grad_(True)
+        if init_opacity is None:
+            o = 0.1 * torch.ones(len(p), 1, device=device)
+        else:
+            o = torch.tensor(init_opacity.astype(np.float32), device=device).clamp(0.01, 0.99)[:, None]
+        self.opacity = inv_sigmoid(o).requires_grad_(True)
+        # paper's resplit hyperparameters (Super4DR Sec. IV-B2): M offsets per seed, scale decayed by alpha; percent_dense_cap bounds the spatial sigma so a Gaussian in a sparse region does not spray very far.
+        self.resplit_M = 2
+        self.resplit_alpha = 0.6
+        self.percent_dense_cap = 0.02
         self._setup_optimizer()
 
     # ---- optimisation state ----------------------------------------------------------------
@@ -142,14 +151,23 @@ class GaussianModel:
             split = sel & (scale_max > percent_dense * self.extent)
             ext = {"xyz": self.xyz[clone].detach(), "f_dc": self.f_dc[clone].detach(), "opacity": self.opacity[clone].detach(), "scaling": self.scaling[clone].detach(), "rotation": self.rotation[clone].detach()}
             if split.any():
-                s = torch.exp(self.scaling[split].detach()).repeat(2, 1)
-                R = build_rotation(self.rotation[split].detach()).repeat(2, 1, 1)
-                off = (R @ (torch.randn(len(s), 3, device=self.device) * s)[..., None])[..., 0]
-                ext["xyz"] = torch.cat([ext["xyz"], self.xyz[split].detach().repeat(2, 1) + off])
-                ext["f_dc"] = torch.cat([ext["f_dc"], self.f_dc[split].detach().repeat(2, 1)])
-                ext["opacity"] = torch.cat([ext["opacity"], self.opacity[split].detach().repeat(2, 1)])
-                ext["scaling"] = torch.cat([ext["scaling"], torch.log(s / (0.8 * 2))])
-                ext["rotation"] = torch.cat([ext["rotation"], self.rotation[split].detach().repeat(2, 1)])
+                # Super4DR Sec. IV-B2 Eq. 26-27 (geometry-aware resplit): offsets ~ N(0, spatial_scale) using the distance to the nearest Gaussian, NOT the visual-scale that gradient-split uses.
+                # The 3DGS offset ~ N(0, visual_scale) puts the new centres off the physical surface (measured: precision 0.44 -> 0.29 on cp).  Scale decayed by alpha (not 1 / 1.6).
+                from scipy.spatial import cKDTree
+                xyz_np = self.xyz.detach().cpu().numpy()
+                sel_idx = torch.nonzero(split).squeeze(1).cpu().numpy()
+                d_nn, _ = cKDTree(xyz_np).query(xyz_np[sel_idx], k=2)
+                spatial = torch.tensor(d_nn[:, 1], dtype=torch.float32, device=self.device).clamp(min=1e-3, max=self.percent_dense_cap * self.extent)
+                M, alpha = self.resplit_M, self.resplit_alpha
+                s_sp = spatial.repeat(M)[:, None].expand(-1, 3)                            # [M*I, 3] isotropic sigma = spatial scale
+                R = build_rotation(self.rotation[split].detach()).repeat(M, 1, 1)
+                off = (R @ (torch.randn_like(s_sp) * s_sp)[..., None])[..., 0]
+                old_sc = torch.exp(self.scaling[split].detach()).repeat(M, 1)
+                ext["xyz"] = torch.cat([ext["xyz"], self.xyz[split].detach().repeat(M, 1) + off])
+                ext["f_dc"] = torch.cat([ext["f_dc"], self.f_dc[split].detach().repeat(M, 1)])
+                ext["opacity"] = torch.cat([ext["opacity"], self.opacity[split].detach().repeat(M, 1)])
+                ext["scaling"] = torch.cat([ext["scaling"], torch.log(alpha * old_sc)])
+                ext["rotation"] = torch.cat([ext["rotation"], self.rotation[split].detach().repeat(M, 1)])
             n_split_remove = split
             if len(ext["xyz"]):
                 self._extend_opt(ext)
@@ -207,6 +225,37 @@ class GaussianModel:
         self.denom = torch.zeros(n, 1, device=dev)
         self.max_radii = torch.zeros(n, device=dev)
         return len(new)
+
+    def _reset_stats(self):
+        n = len(self.xyz)
+        self.grad_accum = torch.zeros(n, 1, device=self.device)
+        self.denom = torch.zeros(n, 1, device=self.device)
+        self.max_radii = torch.zeros(n, device=self.device)
+
+    def prune_unsupported(self, support_tree, radius):
+        """radar-grounded pruning: drop Gaussians farther than `radius` from every seed point (radar map + ground completion).  Radar fixes where structure is; the images refine how it looks.
+        Measured (stage-1 diagnostics on cp): Gaussians created by gradient densification are 20-22 % within 0.3 m of the LiDAR vs 52 % for the seeds, and 11.6 % of them lie above the
+        LiDAR's height ceiling where the radar map has none.  -> number pruned."""
+        d, _ = support_tree.query(self.xyz.detach().cpu().numpy())
+        drop = torch.tensor(d > radius, device=self.device)
+        if drop.any():
+            self._prune_opt(~drop)
+            self._reset_stats()
+        return int(drop.sum())
+
+    def prune_isolated(self, k=8, tau_d=0.6, tau_s=0.4):
+        """the paper's neighbourhood-based pruning (Sec. IV-C2): drop a Gaussian when its mean distance to its k nearest neighbours exceeds tau_d AND its scale exceeds tau_s."""
+        from scipy.spatial import cKDTree
+
+        P = self.xyz.detach().cpu().numpy()
+        d, _ = cKDTree(P).query(P, k=k + 1)
+        far = torch.tensor(d[:, 1:].mean(1) > tau_d, device=self.device)
+        big = torch.exp(self.scaling).max(1).values > tau_s
+        drop = far & big
+        if drop.any():
+            self._prune_opt(~drop)
+            self._reset_stats()
+        return int(drop.sum())
 
     def reset_opacity(self):
         new = inv_sigmoid(torch.clamp_max(torch.sigmoid(self.opacity), 0.01)).detach().clone().requires_grad_(True)

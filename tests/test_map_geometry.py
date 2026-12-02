@@ -37,3 +37,28 @@ def test_rasterizer_matches_pinhole_with_offcentre_principal_point():
         v, u = np.unravel_index(np.argmax(a), a.shape)
         ue, ve = K[0, 0] * p[0] / p[2] + K[0, 2], K[1, 1] * p[1] / p[2] + K[1, 2]
         assert abs(u - ue) < 1.5 and abs(v - ve) < 1.5, (p, (u, v), (ue, ve))
+
+
+def test_voxel_down_keeps_the_strongest_return_per_voxel():
+    import sys
+
+    sys.path.insert(0, "experiments/phase3")
+    from stage1 import voxel_down
+
+    p = np.array([[0.05, 0.05, 0.05], [0.06, 0.06, 0.06], [5.0, 5.0, 5.0]])
+    out = voxel_down(p, 0.25, score=np.array([1.0, 9.0, 3.0]))
+    assert len(out) == 2 and any(np.allclose(o, [0.06, 0.06, 0.06]) for o in out) and not any(np.allclose(o, [0.05, 0.05, 0.05]) for o in out)
+
+
+def test_support_pruning_removes_only_unsupported_gaussians():
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("no CUDA")
+    from scipy.spatial import cKDTree
+
+    from core.map_optimizer.gaussians import GaussianModel
+
+    seeds = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]])
+    xyz = np.concatenate([seeds + 0.1, [[0.0, 0.0, 30.0]]])           # three Gaussians near seeds, one floater 30 m above
+    m = GaussianModel(xyz, np.ones((4, 3)), 10.0)
+    assert m.prune_unsupported(cKDTree(seeds), 0.5) == 1 and len(m.xyz) == 3
