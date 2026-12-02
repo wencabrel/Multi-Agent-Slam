@@ -141,3 +141,37 @@ def blend_at_depth(depth: torch.Tensor, target_cam, src_cams, src_imgs, K, src_m
         w = val * torch.exp(-(col - med[None]).abs().mean(1, keepdim=True) / sharp)
         med = torch.where(nv > 0, (col * w).sum(0) / w.sum(0).clamp_min(1e-6), med)
     return med.clamp(0, 1)
+
+
+@torch.no_grad()
+def splat_depth(refs: list, target_cam: np.ndarray, K: np.ndarray, size: tuple, far: float = 200.0, fill_iters: int = 4) -> torch.Tensor:
+    """Depth of the TARGET view by forward-warping the depth maps of reference views (depth image based rendering).
+    refs: list of (cam [4, 4] world <- camera, depth [H, W] float, valid [H, W] bool).  Every valid reference pixel is back-projected, moved into the target camera and written to the nearest target
+    pixel; where several land on one pixel the NEAREST surface wins (z-buffer).  Small cracks (the surface is magnified in the target) and disocclusions are filled with the FARTHEST valid
+    neighbouring depth (a disoccluded area shows the background), up to `fill_iters` pixels wide; whatever stays empty is `far` (sky-like).  -> [H, W] metres."""
+    H, W = size
+    dev = "cuda"
+    Kt = torch.tensor(K, dtype=torch.float32, device=dev)
+    vs, us = torch.meshgrid(torch.arange(H, device=dev, dtype=torch.float32), torch.arange(W, device=dev, dtype=torch.float32), indexing="ij")
+    rays = torch.stack([(us - Kt[0, 2]) / Kt[0, 0], (vs - Kt[1, 2]) / Kt[1, 1], torch.ones_like(us)], -1)
+    Tinv = torch.linalg.inv(torch.tensor(target_cam, dtype=torch.float32, device=dev))
+    buf = torch.full((H * W,), float("inf"), device=dev)
+    for cam, depth, valid in refs:
+        Ts = torch.tensor(cam, dtype=torch.float32, device=dev)
+        P = rays * torch.as_tensor(depth, dtype=torch.float32, device=dev)[..., None]
+        Xw = P @ Ts[:3, :3].T + Ts[:3, 3]
+        Xt = Xw @ Tinv[:3, :3].T + Tinv[:3, 3]
+        z = Xt[..., 2]
+        u = Xt[..., 0] / z.clamp_min(1e-3) * Kt[0, 0] + Kt[0, 2]
+        v = Xt[..., 1] / z.clamp_min(1e-3) * Kt[1, 1] + Kt[1, 2]
+        ui, vi = u.round().long(), v.round().long()
+        ok = torch.as_tensor(valid, device=dev) & (z > 0.5) & (ui >= 0) & (ui < W) & (vi >= 0) & (vi < H)
+        buf.scatter_reduce_(0, (vi * W + ui)[ok], z[ok], reduce="amin", include_self=True)
+    D = buf.view(H, W)
+    for _ in range(fill_iters):
+        empty = torch.isinf(D)
+        if not bool(empty.any()):
+            break
+        nb = F.max_pool2d(torch.where(empty, torch.full_like(D, -1.0), D)[None, None], 3, 1, 1)[0, 0]
+        D = torch.where(empty & (nb > 0), nb, D)
+    return torch.where(torch.isinf(D), torch.full_like(D, far), D)

@@ -136,3 +136,50 @@ def test_estimated_flow_recovers_the_far_surface():
     img = blend_at_depth(torch.tensor(d, device="cuda"), poses[t], [poses[a], poses[b]], imgs[[a, b]], K)
     e = ((img - imgs[t]) ** 2).mean(0).cpu().numpy()
     assert -10 * np.log10(e[wall].mean()) > 28.0
+
+
+def _cast(K, H, W, o, tex1, tex2):
+    """image of the synthetic scene seen from a camera at world position o (no rotation), plus its exact depth."""
+    vs, us = torch.meshgrid(torch.arange(H, device="cuda").float(), torch.arange(W, device="cuda").float(), indexing="ij")
+    ray = torch.stack([(us - K[0, 2]) / K[0, 0], (vs - K[1, 2]) / K[1, 1], torch.ones_like(us)], -1)
+    o = torch.tensor(o, dtype=torch.float32, device="cuda")
+    Pb = o + ray * ((6.0 - o[2]))
+    inbox = (Pb[..., 0] > -1.0) & (Pb[..., 0] < 1.5) & (Pb[..., 1] > -1.0) & (Pb[..., 1] < 1.0)
+    Pw = o + ray * ((12.0 - o[2]))
+    cw = torch.nn.functional.grid_sample(tex1, torch.stack([Pw[..., 0] / 8.0, Pw[..., 1] / 6.0], -1)[None], align_corners=True)[0]
+    cb = torch.nn.functional.grid_sample(tex2, torch.stack([(Pb[..., 0] - 0.25) / 1.25, Pb[..., 1]], -1)[None], align_corners=True)[0]
+    depth = torch.where(inbox, torch.full_like(us, 6.0) - o[2], torch.full_like(us, 12.0) - o[2])
+    return torch.where(inbox[None], cb, cw), depth
+
+
+def test_target_off_the_path_of_the_sources_is_rendered_by_forward_warping_their_depth():
+    """sources a, b on the x axis; the target is 0.35 m to the side and 0.3 m forward of them: not between them.  Exact source depth, so this tests the forward warp, the z-buffer and the fill."""
+    if not torch.cuda.is_available():
+        pytest.skip("no CUDA")
+    import cv2
+
+    from core.rendering.ibr import blend_at_depth, splat_depth
+
+    K = np.array([[280.0, 0, 160.0], [0, 280.0, 120.0], [0, 0, 1.0]])
+    H, W = 240, 320
+    rng = np.random.default_rng(0)
+    tex1 = torch.nn.functional.interpolate(torch.tensor(rng.random((1, 3, 48, 48)), dtype=torch.float32, device="cuda"), scale_factor=4, mode="bicubic", align_corners=False).clamp(0, 1)
+    tex2 = torch.nn.functional.interpolate(torch.tensor(rng.random((1, 3, 24, 24)), dtype=torch.float32, device="cuda"), scale_factor=6, mode="bicubic", align_corners=False).clamp(0, 1)
+    pos = {"a": (0.4, 0.0, 0.0), "b": (1.2, 0.0, 0.0), "t": (0.75, 0.35, 0.3)}
+    pose = lambda o: np.array([[1, 0, 0, o[0]], [0, 1, 0, o[1]], [0, 0, 1, o[2]], [0, 0, 0, 1.0]])
+    img, dep = {}, {}
+    for k, o in pos.items():
+        img[k], dep[k] = _cast(K, H, W, o, tex1, tex2)
+    refs = [(pose(pos[k]), dep[k].cpu().numpy(), np.ones((H, W), bool)) for k in ("a", "b")]
+    D = splat_depth(refs, pose(pos["t"]), K, (H, W))
+    out = blend_at_depth(D, pose(pos["t"]), [pose(pos["a"]), pose(pos["b"])], torch.stack([img["a"], img["b"]]), K)
+    e = ((out - img["t"]) ** 2).mean(0).cpu().numpy()
+    td = dep["t"].cpu().numpy()
+    box = td < 7.0
+    core = np.zeros((H, W), bool)
+    core[25:-25, 25:-25] = True
+    band = cv2.dilate(box.astype(np.uint8), np.ones((41, 41))) - cv2.erode(box.astype(np.uint8), np.ones((41, 41)))
+    away = core & (band == 0)
+    within = np.abs(D.cpu().numpy() - td) < 0.1 * td
+    assert within[away].mean() > 0.97, within[away].mean()
+    assert -10 * np.log10(e[away].mean()) > 28.0, -10 * np.log10(e[away].mean())

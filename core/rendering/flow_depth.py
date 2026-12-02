@@ -41,3 +41,26 @@ def triangulated_depth(target_cam: np.ndarray, cam_a: np.ndarray, cam_b: np.ndar
         X = (X[:3] / X[3]).T
     z = (np.linalg.inv(target_cam) @ np.c_[X, np.ones(len(X))].T).T[:, 2].reshape(H, W)
     return np.where(np.isfinite(z) & (z > d_min), np.clip(z, d_min, far), far).astype(np.float32)
+
+
+def reference_depth(cam_a: np.ndarray, cam_b: np.ndarray, a_gray: np.ndarray, b_gray: np.ndarray, K: np.ndarray, d_min: float = 1.0, far: float = 200.0, fb_tol: float = 1.5, flows: tuple | None = None):
+    """Depth of the pixels of source a (z in a's camera frame) from the flow a -> b, triangulated with the known poses; -> (depth [H, W] float32, valid [H, W] bool).
+    A pixel is valid when the flow lands inside b and is forward-backward consistent (|f(x) + r(x + f(x))| < fb_tol px) and the triangulated point lies in front of both cameras.
+    Use for a target that is NOT between the two sources: the depth of each source is later forward-warped into the target view (core/rendering/ibr.py: splat_depth)."""
+    H, W = a_gray.shape
+    f, r = flows if flows is not None else (dense_flow(a_gray, b_gray), dense_flow(b_gray, a_gray))
+    gx, gy = np.meshgrid(np.arange(W, dtype=np.float32), np.arange(H, dtype=np.float32))
+    xbx, xby = gx + f[..., 0], gy + f[..., 1]
+    inside = (xbx >= 0) & (xbx <= W - 1) & (xby >= 0) & (xby <= H - 1)
+    rb = cv2.remap(r, xbx, xby, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+    consistent = np.hypot(f[..., 0] + rb[..., 0], f[..., 1] + rb[..., 1]) < fb_tol
+    Pa = K @ np.linalg.inv(cam_a)[:3]
+    Pb = K @ np.linalg.inv(cam_b)[:3]
+    X = cv2.triangulatePoints(Pa, Pb, np.stack([gx, gy], -1).reshape(-1, 2).T.astype(np.float64), np.stack([xbx, xby], -1).reshape(-1, 2).T.astype(np.float64))
+    with np.errstate(divide="ignore", invalid="ignore"):
+        Xw = (X[:3] / X[3]).T
+    h = np.c_[Xw, np.ones(len(Xw))].T
+    za = (np.linalg.inv(cam_a) @ h)[2].reshape(H, W)
+    zb = (np.linalg.inv(cam_b) @ h)[2].reshape(H, W)
+    ok = inside & consistent & np.isfinite(za) & (za > d_min) & (zb > 0.2)
+    return np.where(ok, np.clip(za, d_min, far), far).astype(np.float32), ok
