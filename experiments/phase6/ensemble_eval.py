@@ -177,6 +177,7 @@ def chunks(name, names, P, ref, edges, seeds, K, seed0=0, tkf=None, caches=None)
         out["base"].append(rmse_align(np.concatenate([p[:, :2] for p in Pp]), refp))
         out["fused"].append(rmse_align(np.concatenate([p[:, :2] for p in F]), refp))
         out["n_chunks"].append((len(Pseg), len(placed)))
+        out.setdefault("len_m", []).append(float(np.mean([np.linalg.norm(np.diff(p[:, :2], axis=0), axis=1).sum() for p in Pseg])))
         out["placed"].append(len(placed) / len(Pseg))
         imp = [rmse_align(F[i][:, :2], refseg[c]) < rmse_align(Pseg[c][:, :2], refseg[c]) for i, c in enumerate(placed)]
         out["chunk_improved"].append(float(np.mean(imp)))
@@ -192,7 +193,7 @@ def chunks(name, names, P, ref, edges, seeds, K, seed0=0, tkf=None, caches=None)
         print(f"  seed {sd}: {len(Pseg)} chunks, {len(placed)} placed, union ATE rigid placement {out['base'][-1]:.1f} -> fused {out['fused'][-1]:.1f} m, chunks improved on their own {100 * out['chunk_improved'][-1]:.0f} %, cross-session map agreement (median NN, fused / base) {out['agree'][-1]:.2f} over {len(ag)} chunk pairs, improved in {100 * out['agree_share'][-1]:.0f} %", flush=True)
     b, f = np.array(out["base"]), np.array(out["fused"])
     red = 100 * (1 - f / b)
-    print(f"{name} chunk ensemble ({seeds} random chunkings, K = {K}): union ATE rigid placement {b.mean():.1f} +- {b.std(ddof=1):.1f} m -> fused {f.mean():.1f} +- {f.std(ddof=1):.1f} m; "
+    print(f"{name} chunk ensemble ({seeds} random chunkings, K = {K}, mean chunk length {np.mean(out['len_m']):.0f} m): union ATE rigid placement {b.mean():.1f} +- {b.std(ddof=1):.1f} m -> fused {f.mean():.1f} +- {f.std(ddof=1):.1f} m; "
           f"reduction {red.mean():.1f} % +- {red.std(ddof=1):.1f} (min {red.min():.1f} %, max {red.max():.1f} %); fused better in {int((f < b).sum())} of {seeds}; chunks placed {100 * np.mean(out['placed']):.0f} %; "
           f"chunks improved on their own {100 * np.mean(out['chunk_improved']):.0f} %; cross-session MAP AGREEMENT (reference-free) median NN distance fused / base = {np.nanmean(out['agree']):.2f} +- {np.nanstd(out['agree'], ddof=1):.2f} (1.00 = no change), chunk pairs improved {100 * np.nanmean(out['agree_share']):.0f} %", flush=True)
     return out
