@@ -55,6 +55,24 @@ class CpRig:
         return None if G is None else G @ self.E @ np.linalg.inv(self.C)
 
 
+class EstimatedRig(CpRig):
+    """The same rig with the Livox-frame pose G(t) replaced by an ESTIMATED radar trajectory (position linear, rotation slerp), so that every downstream step (radar map, ground completion, cameras) takes its
+    poses from the odometry instead of the reference.  est_T: [K, 4, 4] world <- radar poses at est_t (already expressed in the world frame used for scoring, e.g. rigidly aligned to the reference)."""
+
+    def __init__(self, repo, est_t, est_T, traj="cp"):
+        super().__init__(repo, traj)
+        self._t = np.asarray(est_t, float)
+        self._p = np.asarray(est_T)[:, :3, 3]
+        self._slerp = Slerp(self._t, Rotation.from_matrix(np.asarray(est_T)[:, :3, :3]))
+        self._Einv = np.linalg.inv(self.E)
+
+    def G(self, t):
+        if t < self._t[0] or t > self._t[-1]:
+            return None
+        Tr = _se3(self._slerp([t]).as_matrix()[0], [np.interp(t, self._t, self._p[:, k]) for k in range(3)])
+        return Tr @ self._Einv                                                    # world_radar = G @ E
+
+
 def undistort_maps(K, dist, size):
     import cv2
 

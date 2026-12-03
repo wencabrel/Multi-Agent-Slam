@@ -35,8 +35,15 @@ def main() -> None:
     ap.add_argument("--max-depth", type=float, default=12.0)
     ap.add_argument("--pixel-stride", type=int, default=3)
     ap.add_argument("--voxel", type=float, default=0.25)
+    ap.add_argument("--est-poses", type=Path, default=None, help="npz (t, T) of ESTIMATED world <- radar poses (Phase 4): every pose comes from the odometry instead of the reference")
+    ap.add_argument("--out-name", default="ground_points.npz")
     a = ap.parse_args()
     rig = CpRig(a.repo)
+    if a.est_poses is not None:
+        from core.map_optimizer.geometry import EstimatedRig
+
+        e = np.load(a.est_poses)
+        rig = EstimatedRig(a.repo, e["t"], e["T"])
     z = np.load(a.cp / "radar.npz")
     pts, off, t = z["pts"], z["off"], z["t"]
     it = np.load(a.cp / "img_t.npy")
@@ -82,7 +89,7 @@ def main() -> None:
         used += 1
     W, C = np.concatenate(W_all), np.concatenate(C_all)
     k = voxel_down(W, a.voxel)
-    np.savez(a.cp / "ground_points.npz", xyz=W[k].astype(np.float32), rgb=C[k].astype(np.float32))
+    np.savez(a.cp / a.out_name, xyz=W[k].astype(np.float32), rgb=C[k].astype(np.float32))
     print(f"frames used {used}, skipped {skipped}; ground points {len(W)} -> {len(k)} after voxel {a.voxel} m", flush=True)
 
 
