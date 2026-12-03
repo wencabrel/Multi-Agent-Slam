@@ -39,9 +39,14 @@ def main() -> None:
     ap.add_argument("--session", default="loop2")
     ap.add_argument("--gaps", type=int, nargs="+", default=[1, 2, 4, 8])
     ap.add_argument("--poses", choices=["gt", "odometry", "fused"], default="gt", help="camera poses of the sources and of the target: ground truth, the radar-inertial odometry, or the Phase 6 fused (drift field + vertical) poses")
+    ap.add_argument("--interp", default="bicubic", choices=["bilinear", "bicubic"])
+    ap.add_argument("--time-offset", type=float, default=None, help="camera clock offset in s (default: the module constant)")
     ap.add_argument("--save", type=Path, default=None)
     ap.add_argument("--out", type=Path, default=None)
     a = ap.parse_args()
+    global TIME_OFFSET
+    if a.time_offset is not None:
+        TIME_OFFSET = a.time_offset
     repo = a.repo.resolve()
     n = a.session
     rig = CpRig(repo)
@@ -95,7 +100,7 @@ def main() -> None:
             src = [i - g, i + g]
             gray = lambda im_: cv2.cvtColor(im_, cv2.COLOR_BGR2GRAY)
             depth = torch.tensor(triangulated_depth(cams[i], cams[src[0]], cams[src[1]], gray(imgs[src[0]]), gray(imgs[src[1]]), rig.K), device="cuda")
-            img = blend_at_depth(depth, cams[i], [cams[s_] for s_ in src], torch.stack([T(imgs[s_]) for s_ in src]), rig.K, src_masks=hood_t[None].expand(len(src), -1, -1))
+            img = blend_at_depth(depth, cams[i], [cams[s_] for s_ in src], torch.stack([T(imgs[s_]) for s_ in src]), rig.K, src_masks=hood_t[None].expand(len(src), -1, -1), interp=a.interp)
             ours = img.permute(1, 2, 0).cpu().numpy()[..., ::-1]
             gt = imgs[i].astype(np.float32) / 255
             itp = interp(i - g, i + g)

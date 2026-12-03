@@ -25,7 +25,7 @@ import ms_dvs as md  # noqa: E402
 
 from core.map_optimizer.geometry import CpRig, undistort_maps  # noqa: E402
 from core.rendering.flow_depth import reference_depth  # noqa: E402
-from core.rendering.ibr_multi import choose_sources, ground_plane, regularise_depth, render_multi  # noqa: E402
+from core.rendering.ibr_multi import choose_sources, ground_plane, regularise_depth, render_multi, session_plane  # noqa: E402
 from core.rendering.ibr import splat_depth  # noqa: E402
 from core.rendering.pose_align import align_pose, refine_by_flow  # noqa: E402
 
@@ -50,6 +50,10 @@ def main() -> None:
     ap.add_argument("--depth-refine", action="store_true")
     ap.add_argument("--rel-range", type=float, default=0.3)
     ap.add_argument("--prior", type=float, default=0.02)
+    ap.add_argument("--interp", default="bicubic", choices=["bilinear", "bicubic", "mix"])
+    ap.add_argument("--plane-min-z", type=float, default=3.0)
+    ap.add_argument("--ground-fill", action=argparse.BooleanOptionalAction, default=True, help="target pixels without depth below the horizon take the road-plane depth instead of 200 m (--no-ground-fill to disable)")
+    ap.add_argument("--plane-mode", default="session", choices=["frame", "session"], help="road plane per source frame (noisy) or one plane for the whole source session (median of plausible per-frame fits)")
     ap.add_argument("--exposure", action="store_true")
     ap.add_argument("--fill", action="store_true")
     ap.add_argument("--dump2", type=Path, default=None, help="training pairs for the learned refinement: render, warped sources, visibility, real frame (uint8)")
@@ -59,6 +63,9 @@ def main() -> None:
     ap.add_argument("--save", type=Path, default=None)
     ap.add_argument("--out", type=Path, default=None)
     a = ap.parse_args()
+    import core.rendering.ibr as ibr_mod
+
+    ibr_mod.DEFAULT_INTERP = a.interp
     repo = a.repo.resolve()
     rig = CpRig(repo)
     K = rig.K
@@ -94,6 +101,23 @@ def main() -> None:
     fw = np.array([c[:3, 2] for c in cams[a.source]])
     depth_cache = {}
 
+    sess = {}
+
+    def session_pl():
+        if "p" not in sess:
+            planes = []
+            for j in range(4, len(cs) - 4, 8):
+                k = j + 2
+                if not (0.4 < np.linalg.norm(cs[k] - cs[j]) < 2.5):
+                    continue
+                d_, v_ = reference_depth(cams[a.source][j], cams[a.source][k], gray(img(a.source, j)), gray(img(a.source, k)), K)
+                p_ = ground_plane(d_, v_ & keep, K, keep)
+                if p_ is not None:
+                    planes.append(p_)
+            sess["p"] = session_plane(planes)
+            print(f"session road plane from {len(planes)} fits: n={None if sess['p'] is None else np.round(sess['p'][0], 3)} h={None if sess['p'] is None else round(sess['p'][1], 2)} m", flush=True)
+        return sess["p"]
+
     def source_depth(j):
         """(depth, valid) of source photograph j from the flow to a partner frame of the same session, ground-plane regularised"""
         if j in depth_cache:
@@ -108,9 +132,11 @@ def main() -> None:
             return None
         d, v = reference_depth(cams[a.source][j], cams[a.source][part], gray(img(a.source, j)), gray(img(a.source, part)), K)
         v = v & keep
+        pl = None
         if not a.no_plane:
-            d, v = regularise_depth(d, v, ground_plane(d, v, K, keep), K, keep)
-        depth_cache[j] = (d, v)
+            pl = ground_plane(d, v, K, keep) if a.plane_mode == "frame" else session_pl()
+            d, v = regularise_depth(d, v, pl, K, keep, min_z=a.plane_min_z)
+        depth_cache[j] = (d, v, pl)
         return depth_cache[j]
 
     def pick(Tq, i_t, **kw):
@@ -133,7 +159,7 @@ def main() -> None:
         if not near or source_depth(near[0]) is None:
             continue
         ja = near[0]
-        d_a, v_a = source_depth(ja)
+        d_a, v_a, _ = source_depth(ja)
         Ta, n_pnp = align_pose(img(a.target, i), Tt, img(a.source, ja), cams[a.source][ja], d_a, v_a, K, msk)
         if Ta is None:
             continue
@@ -143,7 +169,7 @@ def main() -> None:
             continue
         srcs = [(cams[a.source][j], img(a.source, j), *source_depth(j)) for j in idx]
         orc = torch.from_numpy(np.ascontiguousarray(img(a.target, i)[..., ::-1])).permute(2, 0, 1).float().cuda() / 255.0 if a.oracle_depth else None
-        out, D = render_multi(Ta, srcs, K, (480, 640), hood_t, mode=a.mode, refine=a.depth_refine or a.oracle_depth, oracle_rgb=orc, fill_mask=np.ones_like(keep) if a.fill else None, match_exposure=a.exposure, rel_range=a.rel_range, prior=a.prior)
+        out, D = render_multi(Ta, srcs, K, (480, 640), hood_t, mode=a.mode, refine=a.depth_refine or a.oracle_depth, oracle_rgb=orc, fill_mask=np.ones_like(keep) if a.fill else None, match_exposure=a.exposure, ground_fill=a.ground_fill, rel_range=a.rel_range, prior=a.prior)
         gt = img(a.target, i).astype(np.float32) / 255
         warps = None
         res_px = []
@@ -153,7 +179,7 @@ def main() -> None:
                 break
             res_px.append(round(r0, 2))
             Ta = Tn
-            out, D = render_multi(Ta, srcs, K, (480, 640), hood_t, mode=a.mode, refine=a.depth_refine, fill_mask=np.ones_like(keep) if a.fill else None, rel_range=a.rel_range, prior=a.prior)
+            out, D = render_multi(Ta, srcs, K, (480, 640), hood_t, mode=a.mode, refine=a.depth_refine, fill_mask=np.ones_like(keep) if a.fill else None, match_exposure=a.exposure, ground_fill=a.ground_fill, rel_range=a.rel_range, prior=a.prior)
         cp = min(range(len(idx)), key=lambda q: np.linalg.norm(cams[a.source][idx[q]][:3, 3] - Ta[:3, 3]))
         copy = img(a.source, idx[cp]).astype(np.float32) / 255
         if a.dump3 is not None:
@@ -163,12 +189,12 @@ def main() -> None:
             rays = np.stack([(uu - K[0, 2]) / K[0, 0], (vv - K[1, 2]) / K[1, 1], np.ones((480, 640))], -1)
             Xw = (rays * D[..., None]) @ Ta[:3, :3].T + Ta[:3, 3]
             z_src = ((Xw - Sc[:3, 3]) @ Sc[:3, :3])[..., 2]
-            dd, vd = source_depth(c0)
+            dd, vd, _ = source_depth(c0)
             _, cov = splat_depth([(Sc, dd, vd)], Ta, K, (480, 640), return_cover=True)
             a.dump3.mkdir(parents=True, exist_ok=True)
             np.savez_compressed(a.dump3 / f"f{i:04d}.npz", gt=(gt * 255).astype(np.uint8), render=(np.clip(out, 0, 1) * 255).astype(np.uint8), plain=(img(a.source, c0)).astype(np.uint8), mag=(z_src / np.maximum(D, 1e-3)).astype(np.float16), cover=cov.cpu().numpy(), depth=D.astype(np.float16), dist=float(np.linalg.norm(Sc[:3, 3] - Ta[:3, 3])))
         if a.dump2 is not None:
-            _, _, wc, wv = render_multi(Ta, srcs, K, (480, 640), hood_t, mode=a.mode, refine=a.depth_refine, fill_mask=np.ones_like(keep), match_exposure=a.exposure, return_warps=True)
+            _, _, wc, wv = render_multi(Ta, srcs, K, (480, 640), hood_t, mode=a.mode, refine=a.depth_refine, fill_mask=np.ones_like(keep), match_exposure=a.exposure, ground_fill=a.ground_fill, return_warps=True)
             pad = 3 - wc.shape[0]
             wc = np.concatenate([wc, np.zeros((pad,) + wc.shape[1:], wc.dtype)]) if pad > 0 else wc[:3]
             wv = np.concatenate([wv, np.zeros((pad,) + wv.shape[1:], wv.dtype)]) if pad > 0 else wv[:3]

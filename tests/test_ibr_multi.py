@@ -86,3 +86,33 @@ def test_refine_depth_corrects_a_wrong_prior_from_sources_only():
     got = refine_depth(prior, target, cams, imgs, K, None, rel_range=0.3, n_cand=31)
     inner = got[100:380, 100:540]
     assert float((inner - true).abs().median()) < 0.3 * float((prior[0, 0] - true))
+
+
+def test_ground_fill_puts_holes_on_the_road_plane_and_leaves_the_sky():
+    import torch
+
+    from core.rendering.ibr_multi import ground_fill_depth
+
+    K_ = np.array([[500.0, 0, 320], [0, 500.0, 240], [0, 0, 1]])
+    D = torch.full((480, 640), 200.0, device="cuda")                       # nothing has depth: all far
+    plane = (np.array([0.0, 1.0, 0.0]), 1.5)                               # road 1.5 m below a forward camera (y down)
+    cam = np.eye(4)
+    tgt = np.eye(4)
+    tgt[0, 3] = 0.3                                                        # target 0.3 m to the side: same plane equation (the plane is parallel to the motion)
+    out = ground_fill_depth(D, plane, cam, tgt, K_).cpu().numpy()
+    v = np.arange(480)[:, None] * np.ones((1, 640))
+    dz = (v - 240) / 500.0
+    road = (dz > 0.06) & (1.5 / np.maximum(dz, 1e-6) < 55) & (1.5 / np.maximum(dz, 1e-6) > 1.6)
+    assert np.allclose(out[road], (1.5 / dz)[road], rtol=1e-3)
+    assert (out[:230] == 200.0).all()                                      # above the horizon: sky stays far
+
+
+def test_session_plane_ignores_garbage_per_frame_fits():
+    from core.rendering.ibr_multi import session_plane
+
+    rng = np.random.default_rng(0)
+    good = [(np.array([0.0, 1.0, 0.0]) + 0.03 * rng.standard_normal(3), 1.4 + 0.2 * rng.standard_normal(), 2000) for _ in range(30)]
+    bad = [(np.array([-0.05, 0.96, -0.28]), -0.8, 1700)] * 12 + [(np.array([0.1, 0.95, 0.3]), 2.9, 1500)] * 6     # negative height, tilted, too high
+    n, h, used = session_plane(bad + good)
+    assert abs(h - 1.4) < 0.15 and abs(n[1]) > 0.99 and used >= 25
+    assert session_plane(bad) is None

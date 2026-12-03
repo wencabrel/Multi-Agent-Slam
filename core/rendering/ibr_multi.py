@@ -55,9 +55,21 @@ def ground_plane(depth: np.ndarray, valid: np.ndarray, K: np.ndarray, keep: np.n
     return n, float(n @ c), int(inl.sum())
 
 
-def regularise_depth(depth: np.ndarray, valid: np.ndarray, plane, K: np.ndarray, keep: np.ndarray, tol: float = 0.25, max_z: float = 50.0):
+def session_plane(planes: list, h_range=(0.8, 2.6), max_tilt_deg: float = 15.0):
+    """One road plane (n, h) in the CAMERA frame for a whole session, from per-frame fits [(n, h, n_inliers)].  Measured (NTU loop1, 2026-12-03): per-frame RANSAC fits on flow depth were implausible in 44 % of the
+    frames (height -2.3 .. +2.8 m, tilt off by up to 24 deg) and still scattered +-0.3 m / +-3 deg among the plausible ones.  The camera is rigid on the car, so the plane is nearly constant: the median of the plausible
+    fits is a much better plane than any single noisy fit.  -> (unit n, h, number of fits used) or None."""
+    good = [(np.asarray(n, float), float(h)) for n, h, _ in planes if h_range[0] < h < h_range[1] and np.degrees(np.arccos(np.clip(abs(n[1]), 0, 1))) < max_tilt_deg]
+    if len(good) < 5:
+        return None
+    n = np.median(np.stack([g[0] for g in good]), 0)
+    return n / np.linalg.norm(n), float(np.median([g[1] for g in good])), len(good)
+
+
+def regularise_depth(depth: np.ndarray, valid: np.ndarray, plane, K: np.ndarray, keep: np.ndarray, tol: float = 0.25, max_z: float = 50.0, min_z: float = 3.0):
     """Below the horizon of the plane, a pixel with no valid depth, or a depth within `tol` (relative) of the plane's, takes the plane's depth (a road is not a free-form surface); other depths (cars,
-    kerbs, vegetation standing on the road) are kept.  -> (depth, valid)."""
+    kerbs, vegetation standing on the road) are kept.  min_z: no plane fill closer than this.  Within 1-3 m of the camera a sideways shift of the target magnifies the splat so much that it leaves rows of
+    cracks (a dashed / checkerboard pattern on the road in front of the bonnet, NTU 2026-12-03); those pixels are better left without depth (smooth fill).  -> (depth, valid)."""
     if plane is None:
         return depth, valid
     n, h, _ = plane
@@ -66,7 +78,7 @@ def regularise_depth(depth: np.ndarray, valid: np.ndarray, plane, K: np.ndarray,
     ndr = n[0] * (us - K[0, 2]) / K[0, 0] + n[1] * (vs - K[1, 2]) / K[1, 1] + n[2]
     with np.errstate(divide="ignore", invalid="ignore"):
         zp = h / ndr
-    ok = (ndr > 0.04) & (zp < max_z) & (zp > 1.0) & (vs > 250)
+    ok = (ndr > 0.04) & (zp < max_z) & (zp > min_z) & (vs > 250)
     near = valid & (np.abs(depth - zp) < tol * zp)
     take = ok & (near | ~valid) & keep
     d = np.where(take, zp, depth).astype(np.float32)
@@ -96,17 +108,17 @@ def choose_sources(cams: list, target_cam: np.ndarray, max_dist: float = 4.0, ma
     return out
 
 
-def render_multi(target_cam, srcs: list, K, size, hood_t, mode: str = "robust", sharp: float = 0.04, refine: bool = False, oracle_rgb=None, fill_mask: np.ndarray | None = None, match_exposure: bool = False, return_warps: bool = False, **refine_kw):
+def render_multi(target_cam, srcs: list, K, size, hood_t, mode: str = "robust", sharp: float = 0.04, ground_fill: bool = False, refine: bool = False, oracle_rgb=None, fill_mask: np.ndarray | None = None, match_exposure: bool = False, return_warps: bool = False, **refine_kw):
     """srcs: list of (cam, bgr_image uint8 [H, W, 3], depth [H, W], valid [H, W]).  -> (image [H, W, 3] float BGR in [0, 1], coverage [H, W] bool = some source sees the point)"""
-    refs = [(c, d, v) for c, _, d, v in srcs]
+    refs = [(q[0], q[2], q[3]) for q in srcs]
     D = splat_depth(refs, target_cam, K, size)
-    imgs = torch.stack([torch.from_numpy(np.ascontiguousarray(im[..., ::-1])).permute(2, 0, 1).float().cuda() / 255.0 for _, im, _, _ in srcs])
-    cams = [c for c, _, _, _ in srcs]
+    imgs = torch.stack([torch.from_numpy(np.ascontiguousarray(q[1][..., ::-1])).permute(2, 0, 1).float().cuda() / 255.0 for q in srcs])
+    cams = [q[0] for q in srcs]
     if refine:
         D = refine_depth(D, target_cam, cams, imgs, K, hood_t[None].expand(len(srcs), -1, -1), oracle_rgb=oracle_rgb, **refine_kw)
     masks = hood_t[None].expand(len(srcs), -1, -1)
     if mode == "layered":
-        img = render_layered(target_cam, srcs, K, size, hood_t)
+        img = render_layered(target_cam, srcs, K, size, hood_t, ground_fill=ground_fill)
         if fill_mask is not None:
             img = fill_holes(img, fill_mask)
         if return_warps:
@@ -234,7 +246,7 @@ def warp_sources(depth: torch.Tensor, target_cam, src_cams, src_imgs: torch.Tens
 
 
 @torch.no_grad()
-def render_layered(target_cam, srcs: list, K, size, hood_t, grow: int = 2) -> np.ndarray:
+def render_layered(target_cam, srcs: list, K, size, hood_t, grow: int = 2, ground_fill: bool = False) -> np.ndarray:
     """Per-source rendering with fall-back, instead of one merged depth.  Measured (NTU loop2 cross-session, 2026-12-03): 1 source 17.55 dB, 2 sources 17.21, 3 sources 16.63 with the merged z-buffer + colour-consensus
     blend: a wrong depth from ANY source contaminates every pixel (flying pixels in foliage win the z-buffer), and the colour gate then picks colours by agreement with that wrong depth (ghosts, doubled edges).
     Here each source is forward-warped with ITS OWN depth only (self-consistent with its own colours), sources are visited from the nearest camera outward, and a farther source is used only where all nearer
@@ -244,8 +256,10 @@ def render_layered(target_cam, srcs: list, K, size, hood_t, grow: int = 2) -> np
     out = torch.zeros(3, H, W, device="cuda")
     done = torch.zeros(H, W, dtype=torch.bool, device="cuda")
     for rank, q in enumerate(order):
-        cam, im, depth, valid = srcs[q]
+        cam, im, depth, valid = srcs[q][:4]
         D, cover = splat_depth([(cam, depth, valid)], target_cam, K, size, return_cover=True)
+        if ground_fill and len(srcs[q]) > 4 and srcs[q][4] is not None:
+            D = ground_fill_depth(D, srcs[q][4], cam, target_cam, K)
         cover = F.max_pool2d(cover[None, None].float(), 2 * grow + 1, 1, grow)[0, 0] > 0
         t = torch.from_numpy(np.ascontiguousarray(im[..., ::-1])).permute(2, 0, 1).float().cuda()[None] / 255.0
         col = blend_at_depth(D, target_cam, [cam], t, K, src_masks=hood_t[None], mode="robust")
@@ -257,3 +271,23 @@ def render_layered(target_cam, srcs: list, K, size, hood_t, grow: int = 2) -> np
         out = torch.where(take[None], col, out)
         done |= take
     return np.ascontiguousarray(out.permute(1, 2, 0).cpu().numpy()[..., ::-1])
+
+
+@torch.no_grad()
+def ground_fill_depth(D: torch.Tensor, plane_src, src_cam: np.ndarray, target_cam: np.ndarray, K, far: float = 200.0, z_min: float = 1.5, z_max: float = 60.0) -> torch.Tensor:
+    """Pixels that no source surface reached are set to `far` by the splat.  In the lettering on the road (NTU frame 152, 2026-12-03) 91 % of the pixels had no surface: the road was rendered as if at infinity, no
+    parallax, so the letters landed 9-22 px off and looked garbled.  A road pixel without depth lies on the ground plane: its depth is where its ray meets the road plane of the source, moved into the target
+    camera by the relative pose (X_s = R X_t + t, n_s.X_s = h_s  =>  n_t = R^T n_s, h_t = h_s - n_s.t).  Only pixels BELOW the plane's horizon in the target are filled; the sky and everything above stays far."""
+    n_s, h_s = np.asarray(plane_src[0], np.float64), float(plane_src[1])
+    rel = np.linalg.inv(src_cam) @ target_cam
+    R, t = rel[:3, :3], rel[:3, 3]
+    n_t = R.T @ n_s
+    h_t = h_s - float(n_s @ t)
+    H, W = D.shape
+    dev = D.device
+    vs, us = torch.meshgrid(torch.arange(H, device=dev, dtype=torch.float32), torch.arange(W, device=dev, dtype=torch.float32), indexing="ij")
+    nt = torch.tensor(n_t, dtype=torch.float32, device=dev)
+    ndr = nt[0] * (us - float(K[0, 2])) / float(K[0, 0]) + nt[1] * (vs - float(K[1, 2])) / float(K[1, 1]) + nt[2]
+    zp = h_t / ndr.clamp_min(1e-6)
+    fill = (D >= 0.9 * far) & (ndr > 0.04) & (zp > z_min) & (zp < z_max)
+    return torch.where(fill, zp.to(D.dtype), D)
