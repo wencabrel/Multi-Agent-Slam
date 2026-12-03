@@ -55,6 +55,22 @@ def ground_plane(depth: np.ndarray, valid: np.ndarray, K: np.ndarray, keep: np.n
     return n, float(n @ c), int(inl.sum())
 
 
+def merge_depths(ds: list, vs: list, baselines: list, rel_tol: float = 0.12):
+    """Depth of one photograph from SEVERAL partner views.  A foliage pixel hidden from the frame ahead is usually visible from the frame behind (the occlusions fall on opposite sides): measured on NTU loop1, 26 %
+    of the foliage pixels had no valid depth from a single partner (forward-backward check), and the render then had no surface there.  Where several partners are valid and agree (within rel_tol) the depth is
+    the baseline-weighted mean; where they disagree the longer baseline (more accurate triangulation) wins; where one is valid it is used.  -> (depth, valid)."""
+    D = np.stack(ds)
+    V = np.stack(vs)
+    w = np.asarray(baselines, np.float32)[:, None, None] * V
+    wsum = w.sum(0)
+    mean = (D * w).sum(0) / np.maximum(wsum, 1e-6)
+    spread = (np.where(V, np.abs(D - mean[None]), 0) / np.maximum(mean[None], 1e-3)).max(0)
+    longest = np.take_along_axis(D, np.argmax(w, 0)[None], 0)[0]
+    out = np.where(spread < rel_tol, mean, longest)
+    valid = V.any(0)
+    return np.where(valid, out, np.stack(ds)[0]).astype(np.float32), valid
+
+
 def session_plane(planes: list, h_range=(0.8, 2.6), max_tilt_deg: float = 15.0):
     """One road plane (n, h) in the CAMERA frame for a whole session, from per-frame fits [(n, h, n_inliers)].  Measured (NTU loop1, 2026-12-03): per-frame RANSAC fits on flow depth were implausible in 44 % of the
     frames (height -2.3 .. +2.8 m, tilt off by up to 24 deg) and still scattered +-0.3 m / +-3 deg among the plausible ones.  The camera is rigid on the car, so the plane is nearly constant: the median of the plausible

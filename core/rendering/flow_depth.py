@@ -16,10 +16,29 @@ import cv2
 import numpy as np
 
 _DIS = None
+_RAFT = None
+FLOW_BACKEND = "dis"          # "dis" (OpenCV, CPU) or "raft" (torchvision RAFT-large, pretrained, GPU)
+
+
+def raft_flow(a_gray: np.ndarray, b_gray: np.ndarray, iters: int = 12) -> np.ndarray:
+    """RAFT-large optical flow a -> b on grey images replicated to 3 channels; H and W must be divisible by 8 (480 x 640 is) -> [H, W, 2] float32."""
+    import torch
+
+    global _RAFT
+    if _RAFT is None:
+        from torchvision.models.optical_flow import Raft_Large_Weights, raft_large
+
+        _RAFT = raft_large(weights=Raft_Large_Weights.DEFAULT).eval().cuda()
+    to = lambda g: torch.from_numpy(np.repeat(g[None], 3, 0)).float().cuda()[None] / 127.5 - 1.0
+    with torch.no_grad():
+        f = _RAFT(to(a_gray), to(b_gray), num_flow_updates=iters)[-1][0]
+    return f.permute(1, 2, 0).cpu().numpy().astype(np.float32)
 
 
 def dense_flow(a_gray: np.ndarray, b_gray: np.ndarray) -> np.ndarray:
-    """DIS optical flow a -> b (a(x) ~ b(x + f(x))), uint8 grey images -> [H, W, 2] float32."""
+    """Optical flow a -> b (a(x) ~ b(x + f(x))), uint8 grey images -> [H, W, 2] float32.  Backend: module variable FLOW_BACKEND."""
+    if FLOW_BACKEND == "raft":
+        return raft_flow(a_gray, b_gray)
     global _DIS
     if _DIS is None:
         _DIS = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_MEDIUM)

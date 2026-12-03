@@ -116,3 +116,19 @@ def test_session_plane_ignores_garbage_per_frame_fits():
     n, h, used = session_plane(bad + good)
     assert abs(h - 1.4) < 0.15 and abs(n[1]) > 0.99 and used >= 25
     assert session_plane(bad) is None
+
+
+def test_merge_depths_fills_occlusions_and_prefers_the_longer_baseline():
+    from core.rendering.ibr_multi import merge_depths
+
+    a = np.full((20, 20), 10.0, np.float32)
+    b = np.full((20, 20), 10.0, np.float32)
+    va = np.ones((20, 20), bool)
+    vb = np.ones((20, 20), bool)
+    va[:, :5] = False                                   # hidden from partner A
+    vb[:, 15:] = False                                  # hidden from partner B
+    b[10:, 5:10] = 14.0                                 # the two partners disagree here: the longer baseline (B) wins
+    d, v = merge_depths([a, b], [va, vb], [0.5, 1.5])
+    assert v.all()
+    assert np.allclose(d[:, :5], 10.0) and np.allclose(d[:, 15:], 10.0)
+    assert np.allclose(d[10:, 5:10], 14.0)

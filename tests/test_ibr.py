@@ -183,3 +183,15 @@ def test_target_off_the_path_of_the_sources_is_rendered_by_forward_warping_their
     within = np.abs(D.cpu().numpy() - td) < 0.1 * td
     assert within[away].mean() > 0.97, within[away].mean()
     assert -10 * np.log10(e[away].mean()) > 28.0, -10 * np.log10(e[away].mean())
+
+
+def test_raft_flow_recovers_a_known_shift():
+    import cv2
+
+    from core.rendering.flow_depth import raft_flow
+
+    rng = np.random.default_rng(0)
+    a = cv2.GaussianBlur((rng.random((480, 640)) * 255).astype(np.uint8), (0, 0), 2.0)
+    b = cv2.warpAffine(a, np.float32([[1, 0, 7.3], [0, 1, -4.1]]), (640, 480), borderMode=cv2.BORDER_REFLECT)
+    f = raft_flow(a, b)[100:380, 100:540]
+    assert abs(np.median(f[..., 0]) - 7.3) < 0.6 and abs(np.median(f[..., 1]) + 4.1) < 0.6

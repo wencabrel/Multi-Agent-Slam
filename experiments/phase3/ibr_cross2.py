@@ -25,7 +25,7 @@ import ms_dvs as md  # noqa: E402
 
 from core.map_optimizer.geometry import CpRig, undistort_maps  # noqa: E402
 from core.rendering.flow_depth import reference_depth  # noqa: E402
-from core.rendering.ibr_multi import choose_sources, ground_plane, regularise_depth, render_multi, session_plane  # noqa: E402
+from core.rendering.ibr_multi import choose_sources, ground_plane, merge_depths, regularise_depth, render_multi, session_plane  # noqa: E402
 from core.rendering.ibr import splat_depth  # noqa: E402
 from core.rendering.pose_align import align_pose, refine_by_flow  # noqa: E402
 
@@ -54,6 +54,8 @@ def main() -> None:
     ap.add_argument("--plane-min-z", type=float, default=3.0)
     ap.add_argument("--ground-fill", action=argparse.BooleanOptionalAction, default=True, help="target pixels without depth below the horizon take the road-plane depth instead of 200 m (--no-ground-fill to disable)")
     ap.add_argument("--plane-mode", default="session", choices=["frame", "session"], help="road plane per source frame (noisy) or one plane for the whole source session (median of plausible per-frame fits)")
+    ap.add_argument("--flow", default="raft", choices=["dis", "raft"], help="dense optical flow backend for the source depth and the pose refinement")
+    ap.add_argument("--two-partners", action=argparse.BooleanOptionalAction, default=True, help="source depth from the frames ahead AND behind, merged (fills what is occluded in one view; --no-two-partners for one)")
     ap.add_argument("--exposure", action="store_true")
     ap.add_argument("--fill", action="store_true")
     ap.add_argument("--dump2", type=Path, default=None, help="training pairs for the learned refinement: render, warped sources, visibility, real frame (uint8)")
@@ -66,6 +68,9 @@ def main() -> None:
     import core.rendering.ibr as ibr_mod
 
     ibr_mod.DEFAULT_INTERP = a.interp
+    import core.rendering.flow_depth as fd_mod
+
+    fd_mod.FLOW_BACKEND = a.flow
     repo = a.repo.resolve()
     rig = CpRig(repo)
     K = rig.K
@@ -119,18 +124,28 @@ def main() -> None:
         return sess["p"]
 
     def source_depth(j):
-        """(depth, valid) of source photograph j from the flow to a partner frame of the same session, ground-plane regularised"""
+        """(depth, valid, plane) of source photograph j from the flow to one partner frame of the same session (--two-partners: one on each side, merged), ground-plane regularised"""
         if j in depth_cache:
             return depth_cache[j]
-        part = None
+        parts = []
         for k in (j + 2, j - 2, j + 3, j - 3, j + 1, j - 1):
-            if 0 <= k < len(cs) and 0.4 < np.linalg.norm(cs[k] - cs[j]) < 2.5 and fw[k] @ fw[j] > 0.95:
-                part = k
+            if not (0 <= k < len(cs) and 0.4 < np.linalg.norm(cs[k] - cs[j]) < 2.5 and fw[k] @ fw[j] > 0.95):
+                continue
+            if parts and (k - j) * (parts[0][0] - j) > 0:
+                continue                                            # a second partner must be on the OTHER side of the photograph
+            parts.append((k, float(np.linalg.norm(cs[k] - cs[j]))))
+            if not a.two_partners or len(parts) == 2:
                 break
-        if part is None:
+        if not parts:
             depth_cache[j] = None
             return None
-        d, v = reference_depth(cams[a.source][j], cams[a.source][part], gray(img(a.source, j)), gray(img(a.source, part)), K)
+        ds, vs, bl = [], [], []
+        for k, b_ in parts:
+            d_, v_ = reference_depth(cams[a.source][j], cams[a.source][k], gray(img(a.source, j)), gray(img(a.source, k)), K)
+            ds.append(d_)
+            vs.append(v_)
+            bl.append(b_)
+        d, v = merge_depths(ds, vs, bl) if len(ds) > 1 else (ds[0], vs[0])
         v = v & keep
         pl = None
         if not a.no_plane:
