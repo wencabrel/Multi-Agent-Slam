@@ -29,6 +29,7 @@ import ms_dvs as md  # noqa: E402
 from core.map_optimizer.geometry import CpRig, undistort_maps  # noqa: E402
 from core.rendering.flow_depth import reference_depth  # noqa: E402
 from core.rendering.ibr import blend_at_depth, splat_depth  # noqa: E402
+from core.rendering.pose_align import align_pose  # noqa: E402
 
 TIME_OFFSET = 0.2
 
@@ -43,6 +44,8 @@ def main() -> None:
     ap.add_argument("--max-head", type=float, default=25.0)
     ap.add_argument("--step", type=int, default=8)
     ap.add_argument("--shift-oracle", action="store_true")
+    ap.add_argument("--tilt", type=Path, default=None, help="npz of per-image world-frame (roll, pitch) corrections in degrees, one array per session")
+    ap.add_argument("--align", action="store_true", help="render-time PnP alignment of the target pose against source a (3-D points from its flow depth); the target photograph is used for the alignment, as a camera in service would use its live frame")
     ap.add_argument("--save", type=Path, default=None)
     ap.add_argument("--out", type=Path, default=None)
     a = ap.parse_args()
@@ -61,6 +64,14 @@ def main() -> None:
         at = md.radar_pose_fn(R_, p_, c["t"])
         it = np.load(repo / f"outputs/phase3/ms/{n}/img_t.npy")
         cams[n] = [at(t_ + TIME_OFFSET) @ np.linalg.inv(rig.C) for t_ in it]
+        if a.tilt is not None:
+            from scipy.spatial.transform import Rotation as Rot
+
+            dl = np.load(a.tilt)[n]
+            for k_, c_ in enumerate(cams[n]):
+                Q = np.eye(4)
+                Q[:3, :3] = Rot.from_rotvec(np.radians(np.r_[dl[k_], 0.0])).as_matrix()
+                c_[:3, :3] = Q[:3, :3] @ c_[:3, :3]
         imgs[n] = {}
         times[n] = it
 
@@ -125,11 +136,16 @@ def main() -> None:
         ia, ib = img(a.source, ja), img(a.source, jb)
         da, va = reference_depth(ca, cb, gray(ia), gray(ib), rig.K)
         db, vb = reference_depth(cb, ca, gray(ib), gray(ia), rig.K)
+        n_pnp = 0
+        if a.align:
+            Ta, n_pnp = align_pose(img(a.target, i), Tt, ia, ca, da, va & keep, rig.K, msk)
+            if Ta is not None:
+                Tt = Ta
         D = splat_depth([(ca, da, va & keep), (cb, db, vb & keep)], Tt, rig.K, (480, 640))
         out = blend_at_depth(D, Tt, [ca, cb], torch.stack([T(ia), T(ib)]), rig.K, src_masks=hood_t[None].expand(2, -1, -1))
         ours = out.permute(1, 2, 0).cpu().numpy()[..., ::-1]
         gt = img(a.target, i).astype(np.float32) / 255
-        row = {"frame": i, "src": src, "dist_m": float(d[ja]), "head_deg": float(np.degrees(np.arccos(np.clip(cosh[ja], -1, 1)))), "ours": psnr(gt, ours), "copy": max(psnr(gt, ia.astype(np.float32) / 255), psnr(gt, ib.astype(np.float32) / 255))}
+        row = {"frame": i, "src": src, "dist_m": float(d[ja]), "head_deg": float(np.degrees(np.arccos(np.clip(cosh[ja], -1, 1)))), "pnp_inliers": n_pnp, "ours": psnr(gt, ours), "copy": max(psnr(gt, ia.astype(np.float32) / 255), psnr(gt, ib.astype(np.float32) / 255))}
         chk = img_pose_check(i, ja)
         if chk:
             row["pose_check"] = chk

@@ -1,0 +1,177 @@
+"""Phase 3: multi-source cross-session rendering (core/rendering/ibr_multi.py) with render-time pose alignment (core/rendering/pose_align.py).  Target = frames of one session, sources = photographs of ANOTHER session.
+
+For each target frame: the registered pose (Phase 6 fused + optional tilt field) is aligned against the nearest source photograph (PnP on its flow-depth 3-D points); then up to --n-src source photographs around the ALIGNED
+pose are chosen, each with its own flow depth (partner frame of the same session) regularised by its ground plane; depths are forward-warped into the target and the colour blended.  A contact sheet is written for EVERY
+frame: real | nearest source photo | ours | absolute error, with the PSNR and the fraction of black (not covered) pixels.
+
+usage: PYTHONPATH=. python experiments/phase3/ibr_cross2.py --target loop2 --source loop1 --tilt <npz> --save <dir>
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+import cv2
+import numpy as np
+import torch
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import ms_common as mc  # noqa: E402
+import ms_dvs as md  # noqa: E402
+
+from core.map_optimizer.geometry import CpRig, undistort_maps  # noqa: E402
+from core.rendering.flow_depth import reference_depth  # noqa: E402
+from core.rendering.ibr_multi import choose_sources, ground_plane, regularise_depth, render_multi  # noqa: E402
+from core.rendering.pose_align import align_pose, refine_by_flow  # noqa: E402
+
+TIME_OFFSET = 0.2
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--repo", type=Path, default=Path("."))
+    ap.add_argument("--target", default="loop2")
+    ap.add_argument("--source", default="loop1")
+    ap.add_argument("--tilt", type=Path, default=None)
+    ap.add_argument("--max-dist", type=float, default=4.0)
+    ap.add_argument("--max-head", type=float, default=25.0)
+    ap.add_argument("--exclude", type=int, default=-1, help="same-session control: do not use sources within this many frames of the target")
+    ap.add_argument("--behind", type=float, nargs=2, default=None, help="force one source this many metres behind the target (lo hi)")
+    ap.add_argument("--n-src", type=int, default=5)
+    ap.add_argument("--mode", default="robust")
+    ap.add_argument("--no-plane", action="store_true")
+    ap.add_argument("--step", type=int, default=8)
+    ap.add_argument("--refine", type=int, default=0, help="iterations of render -> flow -> pose correction")
+    ap.add_argument("--depth-refine", action="store_true")
+    ap.add_argument("--rel-range", type=float, default=0.3)
+    ap.add_argument("--prior", type=float, default=0.02)
+    ap.add_argument("--exposure", action="store_true")
+    ap.add_argument("--fill", action="store_true")
+    ap.add_argument("--dump", type=Path, default=None)
+    ap.add_argument("--save", type=Path, default=None)
+    ap.add_argument("--out", type=Path, default=None)
+    a = ap.parse_args()
+    repo = a.repo.resolve()
+    rig = CpRig(repo)
+    K = rig.K
+    Z = np.load(repo / "outputs/phase3/ms/poses.npz")
+    mx, my = undistort_maps(K, rig.dist, rig.size)
+    hood = np.load(repo / "outputs/phase3/ms/hood_mask_arc.npy")
+    keep = ~hood
+    hood_t = torch.tensor(hood, device="cuda")
+    msk = keep.astype(np.uint8) * 255
+    cams = {}
+    for n in (a.target, a.source):
+        c = mc.load_cache(repo, n)
+        R_, p_ = mc.frame_poses(c, Z[f"t_{n}"], Z[f"P0_{n}"], Z[f"F_{n}"], Z[f"C_{n}"])
+        at = md.radar_pose_fn(R_, p_, c["t"])
+        it = np.load(repo / f"outputs/phase3/ms/{n}/img_t.npy")
+        cams[n] = [at(t_ + TIME_OFFSET) @ np.linalg.inv(rig.C) for t_ in it]
+        if a.tilt is not None:
+            from scipy.spatial.transform import Rotation as Rot
+
+            dl = np.load(a.tilt)[n]
+            for k_, c_ in enumerate(cams[n]):
+                c_[:3, :3] = Rot.from_rotvec(np.radians(np.r_[dl[k_], 0.0])).as_matrix() @ c_[:3, :3]
+    cache_img = {}
+
+    def img(n, i):
+        if (n, i) not in cache_img:
+            cache_img[(n, i)] = cv2.remap(cv2.imread(str(repo / f"outputs/phase3/ms/{n}/img/{i:05d}.jpg")), mx, my, cv2.INTER_LINEAR)
+        return cache_img[(n, i)]
+
+    gray = lambda im: cv2.cvtColor(im, cv2.COLOR_BGR2GRAY)
+    psnr = lambda x, y: float(-10 * np.log10((((x - y) ** 2).mean(2))[keep].mean()))
+    cs = np.array([c[:3, 3] for c in cams[a.source]])
+    fw = np.array([c[:3, 2] for c in cams[a.source]])
+    depth_cache = {}
+
+    def source_depth(j):
+        """(depth, valid) of source photograph j from the flow to a partner frame of the same session, ground-plane regularised"""
+        if j in depth_cache:
+            return depth_cache[j]
+        part = None
+        for k in (j + 2, j - 2, j + 3, j - 3, j + 1, j - 1):
+            if 0 <= k < len(cs) and 0.4 < np.linalg.norm(cs[k] - cs[j]) < 2.5 and fw[k] @ fw[j] > 0.95:
+                part = k
+                break
+        if part is None:
+            depth_cache[j] = None
+            return None
+        d, v = reference_depth(cams[a.source][j], cams[a.source][part], gray(img(a.source, j)), gray(img(a.source, part)), K)
+        v = v & keep
+        if not a.no_plane:
+            d, v = regularise_depth(d, v, ground_plane(d, v, K, keep), K, keep)
+        depth_cache[j] = (d, v)
+        return depth_cache[j]
+
+    def pick(Tq, i_t, **kw):
+        if a.exclude < 0:
+            return choose_sources(cams[a.source], Tq, **kw)  # (behind is handled by choose_sources itself)
+        allc = choose_sources(cams[a.source], Tq, **{**kw, "n_src": 60, "min_spacing": 0.0})
+        allc = [j for j in allc if abs(j - i_t) > a.exclude]
+        out = []
+        for j in allc:
+            if all(np.linalg.norm(cs[j] - cs[k]) >= kw.get("min_spacing", 0.9) for k in out):
+                out.append(j)
+            if len(out) == kw.get("n_src", 5):
+                break
+        return out
+
+    rows = []
+    for i in range(0, len(cams[a.target]), a.step):
+        Tt = cams[a.target][i]
+        near = pick(Tt, i, max_dist=a.max_dist + 2, n_src=1)
+        if not near or source_depth(near[0]) is None:
+            continue
+        ja = near[0]
+        d_a, v_a = source_depth(ja)
+        Ta, n_pnp = align_pose(img(a.target, i), Tt, img(a.source, ja), cams[a.source][ja], d_a, v_a, K, msk)
+        if Ta is None:
+            continue
+        shift = float(np.linalg.norm(Ta[:3, 3] - Tt[:3, 3]))
+        idx = [j for j in pick(Ta, i, max_dist=a.max_dist, n_src=a.n_src, max_head_deg=a.max_head, behind=tuple(a.behind) if a.behind else None) if source_depth(j) is not None]
+        if len(idx) < 2:
+            continue
+        srcs = [(cams[a.source][j], img(a.source, j), *source_depth(j)) for j in idx]
+        out, D = render_multi(Ta, srcs, K, (480, 640), hood_t, mode=a.mode, refine=a.depth_refine, fill_mask=np.ones_like(keep) if a.fill else None, match_exposure=a.exposure, rel_range=a.rel_range, prior=a.prior)
+        gt = img(a.target, i).astype(np.float32) / 255
+        res_px = []
+        for _ in range(a.refine):
+            Tn, r1, r0 = refine_by_flow(out, img(a.target, i), D, Ta, K, valid=keep)
+            if Tn is None:
+                break
+            res_px.append(round(r0, 2))
+            Ta = Tn
+            out, D = render_multi(Ta, srcs, K, (480, 640), hood_t, mode=a.mode, refine=a.depth_refine, fill_mask=np.ones_like(keep) if a.fill else None, rel_range=a.rel_range, prior=a.prior)
+        cp = min(range(len(idx)), key=lambda q: np.linalg.norm(cams[a.source][idx[q]][:3, 3] - Ta[:3, 3]))
+        copy = img(a.source, idx[cp]).astype(np.float32) / 255
+        if a.dump is not None:
+            a.dump.mkdir(parents=True, exist_ok=True)
+            np.savez_compressed(a.dump / f"f{i:04d}.npz", gt=gt, ours=out, copy=copy)
+        out = np.where(hood[..., None], copy, out)
+        holes = float((out.sum(2) == 0)[keep].mean())
+        row = {"frame": i, "n_src": len(idx), "pnp": n_pnp, "pose_shift_m": shift, "nearest_m": float(np.linalg.norm(cams[a.source][idx[cp]][:3, 3] - Ta[:3, 3])), "ours": psnr(gt, out), "full_frame": float(-10 * np.log10(((gt - out) ** 2).mean())), "copy": psnr(gt, copy), "holes": holes if not a.fill else float((out.sum(2) == 0)[keep].mean()), "resid_px": res_px}
+        rows.append(row)
+        if a.save is not None:
+            a.save.mkdir(parents=True, exist_ok=True)
+            err = np.clip(np.abs(gt - out).mean(2) * 3, 0, 1)
+            pic = np.concatenate([gt, copy, out, np.repeat(err[..., None], 3, 2)], 1)
+            pic = cv2.resize((pic * 255).astype(np.uint8), (1280, 240))
+            for x0, txt in ((6, f"real {a.target} #{i}"), (326, f"nearest src {row['copy']:.1f} dB"), (646, f"ours {row['ours']:.1f} dB, {len(idx)} src, holes {100 * holes:.1f}%"), (966, "abs error x3")):
+                cv2.putText(pic, txt, (x0, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1)
+            cv2.imwrite(str(a.save / f"f{i:04d}.jpg"), pic)
+    o = np.array([r["ours"] for r in rows])
+    c = np.array([r["copy"] for r in rows])
+    print(f"   full frame incl. the bonnet (what you see): ours {np.mean([r['full_frame'] for r in rows]):.2f} dB")
+    print(f"[{a.mode}, plane={'off' if a.no_plane else 'on'}, n_src<={a.n_src}] {len(rows)} frames: ours {o.mean():.2f} dB | nearest source photo {c.mean():.2f} dB | ours better on {int((o > c).sum())}/{len(rows)} | black fraction {100 * np.mean([r['holes'] for r in rows]):.1f}% | PnP shift median {np.median([r['pose_shift_m'] for r in rows]):.2f} m | nearest source after alignment median {np.median([r['nearest_m'] for r in rows]):.2f} m")
+    if a.out:
+        a.out.write_text(json.dumps(rows, indent=1))
+
+
+if __name__ == "__main__":
+    main()
