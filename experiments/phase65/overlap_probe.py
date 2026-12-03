@@ -35,11 +35,11 @@ def features(p):
     return o3d.pipelines.registration.compute_fpfh_feature(p, o3d.geometry.KDTreeSearchParamHybrid(radius=VOX * 8, max_nn=100))
 
 
-def register(src, dst, f_src, f_dst, thr=1.0):
+def register(src, dst, f_src, f_dst, thr=1.0, iters=200000):
     r = o3d.pipelines.registration.registration_ransac_based_on_feature_matching(
         src, dst, f_src, f_dst, True, VOX * 2.5, o3d.pipelines.registration.TransformationEstimationPointToPoint(False), 3,
         [o3d.pipelines.registration.CorrespondenceCheckerBasedOnEdgeLength(0.9), o3d.pipelines.registration.CorrespondenceCheckerBasedOnDistance(VOX * 2.5)],
-        o3d.pipelines.registration.RANSACConvergenceCriteria(200000, 0.999))
+        o3d.pipelines.registration.RANSACConvergenceCriteria(iters, 0.999))
     r2 = o3d.pipelines.registration.registration_icp(src, dst, thr, r.transformation, o3d.pipelines.registration.TransformationEstimationPointToPlane())
     return r2
 
