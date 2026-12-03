@@ -38,8 +38,8 @@ def poses_of(z) -> np.ndarray:
     return T
 
 
-def run(repo: Path, seq: str) -> dict:
-    z = np.load(repo / f"outputs/front_end/rio/ntu_{seq}.npz")
+def run(repo: Path, seq: str, rio_dir: str = "outputs/front_end/rio") -> dict:
+    z = np.load(repo / rio_dir / f"ntu_{seq}.npz")
     g = read_gt_odom(repo / f"data/ntu4dradlm/{seq}/gt_odom.txt")
     T_gt = traj_eval.interp_gt(g.t, g.xyz, g.quat_xyzw, z["t"])
     m = traj_eval.evaluate(poses_of(z), T_gt)
@@ -121,10 +121,11 @@ def main() -> None:
     ap.add_argument("--repo", type=Path, default=Path("."))
     ap.add_argument("--seq", nargs="+", default=list(SEQ))
     ap.add_argument("--out", type=Path, default=Path("outputs/phase4"))
+    ap.add_argument("--rio-dir", default="outputs/front_end/rio", help="trajectories to score (rio.py output directory)")
     ap.add_argument("--map-cp", action="store_true", help="also build and score the cp radar map with reference vs estimated poses")
     a = ap.parse_args()
     repo = a.repo.resolve()
-    rows = [run(repo, s) for s in a.seq]
+    rows = [run(repo, s, a.rio_dir) for s in a.seq]
     a.out.mkdir(parents=True, exist_ok=True)
     (a.out / "single_session_traj.json").write_text(json.dumps(rows, indent=1))
     if a.map_cp:

@@ -21,9 +21,10 @@ from pathlib import Path
 
 import numpy as np
 
-from core.radar.attitude import GATE_DEFAULT, KP_DEFAULT, integrate_mahony
+from core.radar.attitude import GATE_DEFAULT, KP_DEFAULT, causal_lowpass, integrate_mahony
 
 HANDHELD_SPEED_THRESH = 3.0  # m/s; below this median, switch to EM-ICP-yaw mode
+HANDHELD_ACC_LP_S, HANDHELD_KP, HANDHELD_GATE = 1.0, 0.5, 0.3  # handheld gravity feedback on the 1 s low-passed accelerometer (nyl ATE 22.0 -> 6.1 m, garden 3.34 -> 2.70 m, cp 1.03 -> 1.04 m)
 HANDHELD_EMICP_SCHED = (2.0, 1.5, 1.0, 0.7, 0.5, 0.35, 0.35, 0.35)  # bandwidth schedule (m)
 
 
@@ -71,8 +72,9 @@ def _icp_yaw_rates(cache_dir: Path, traj: str):
 
 
 def refine(odom_npz: Path, imu_npz: Path, kp: float, gate: float,
-           mode: str = "auto", repo: Path = Path("."), traj: str = "") -> dict:
-    """mode: 'auto' (detect by speed), 'vehicle' (gyro + Mahony), 'handheld' (gyro pitch/roll + ICP yaw + Doppler scale)."""
+           mode: str = "auto", repo: Path = Path("."), traj: str = "", handheld_attitude: str = "gyro") -> dict:
+    """mode: 'auto' (detect by speed), 'vehicle' (gyro + Mahony), 'handheld' (pitch/roll + ICP yaw).  handheld_attitude: 'gyro' (Phase 2: pitch/roll from the gyro alone) or 'gravity' (gravity feedback on the causal
+    1 s low-passed accelerometer: nyl ATE 22.0 -> 6.1 m, garden 3.34 -> 2.70 m, cp ATE unchanged 1.04 m, BUT the cp end-to-end map F-score falls 0.311 -> 0.256: the better rotation exposes the vertical drift)."""
     z = np.load(odom_npz)
     t_scan, v, R_orig, p_orig = z["t"], z["v_radar"].copy(), z["R"], z["p"]
     imu = np.load(imu_npz)
@@ -90,10 +92,13 @@ def refine(odom_npz: Path, imu_npz: Path, kp: float, gate: float,
         mode = "handheld" if med_speed < HANDHELD_SPEED_THRESH else "vehicle"
     imu_speed = np.interp(it, t_scan, scan_speed)
     if mode == "handheld":
-        # Handheld: gyro-only pitch/roll (Mahony kp=0 here; don't apply vertical correction
-        # because handheld pitch/roll are already small from slow motion). Replace yaw with ICP.
+        # Handheld: pitch/roll from the gyro with gravity feedback on the low-passed accelerometer (before 2026-12-03: gyro only, which drifted up to 15 deg on nyl). Replace yaw with ICP.
         from scipy.spatial.transform import Rotation as _Rot
-        Rs_gy = integrate_mahony(it, gyro, acc, bias=bias, kp=0.0, gate=gate, g0=g0)
+        if handheld_attitude == "gravity":
+            acc_lp = causal_lowpass(acc, 1.0 / float(np.median(np.diff(it))), HANDHELD_ACC_LP_S)   # gait accelerations average out; gravity stays
+            Rs_gy = integrate_mahony(it, gyro, acc_lp, bias=bias, kp=HANDHELD_KP, gate=HANDHELD_GATE, g0=g0)
+        else:
+            Rs_gy = integrate_mahony(it, gyro, acc, bias=bias, kp=0.0, gate=gate, g0=g0)
         idx = np.clip(np.searchsorted(it, t_scan), 0, len(it) - 1)
         R_gy = Rs_gy[idx]
         icp_yaw = _icp_yaw_rates(repo, traj)
@@ -132,13 +137,15 @@ def main() -> None:
     ap.add_argument("--kp", type=float, default=KP_DEFAULT)
     ap.add_argument("--gate", type=float, default=GATE_DEFAULT)
     ap.add_argument("--mode", choices=("auto","vehicle","handheld"), default="auto")
+    ap.add_argument("--handheld-attitude", choices=("gyro", "gravity"), default="gyro")
+    ap.add_argument("--out-dir", type=Path, default=None, help="default outputs/front_end/rio")
     a = ap.parse_args()
-    out = a.repo.resolve() / "outputs/front_end/rio"
+    out = a.out_dir or a.repo.resolve() / "outputs/front_end/rio"
     out.mkdir(parents=True, exist_ok=True)
     for tr in a.traj:
         odom = a.repo / f"outputs/p5_snail/odometry/odom_ntu_{tr}_oculii.npz"
         imu = a.repo / f"outputs/front_end/imu/ntu_{tr}.npz"
-        res = refine(odom, imu, a.kp, a.gate, mode=a.mode, repo=a.repo, traj=tr)
+        res = refine(odom, imu, a.kp, a.gate, mode=a.mode, repo=a.repo, traj=tr, handheld_attitude=a.handheld_attitude)
         np.savez(
             out / f"ntu_{tr}.npz",
             t=res["t"], p=res["p"], R=res["R"], v_radar=res["v_radar"],

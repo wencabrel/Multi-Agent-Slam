@@ -98,3 +98,17 @@ def test_cruise_requires_smooth_motion_not_just_high_speed():
     # cruise suppressed by high gyro -> body_up drifts in xy (gravity drifts from world-z)
     tilt_angle = np.arccos(body_up[2])
     assert tilt_angle > 0.3
+
+
+def test_causal_lowpass_keeps_gravity_and_removes_gait_accelerations():
+    from core.radar.attitude import causal_lowpass
+
+    rate = 200.0
+    t = np.arange(0, 20, 1 / rate)
+    g = np.array([0.0, 0.0, 9.81])
+    gait = 2.5 * np.sin(2 * np.pi * 2.0 * t)[:, None] * np.array([1.0, 0.3, 0.5])      # 2 Hz walking accelerations, +-2.5 m/s^2
+    acc = g + gait
+    out = causal_lowpass(acc, rate, 1.0)[int(5 * rate):]
+    assert np.abs(out - g).max() < 0.5                                                  # gravity direction survives
+    assert np.abs(acc[int(5 * rate):] - g).max() > 2.0                                  # the raw signal does not
+    assert np.allclose(causal_lowpass(np.tile(g, (50, 1)), rate, 1.0)[0], g * (1 / (1 * rate + 1)), atol=1e-9)   # causal: the first sample depends only on itself
