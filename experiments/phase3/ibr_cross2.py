@@ -26,6 +26,7 @@ import ms_dvs as md  # noqa: E402
 from core.map_optimizer.geometry import CpRig, undistort_maps  # noqa: E402
 from core.rendering.flow_depth import reference_depth  # noqa: E402
 from core.rendering.ibr_multi import choose_sources, ground_plane, regularise_depth, render_multi  # noqa: E402
+from core.rendering.ibr import splat_depth  # noqa: E402
 from core.rendering.pose_align import align_pose, refine_by_flow  # noqa: E402
 
 TIME_OFFSET = 0.2
@@ -53,6 +54,7 @@ def main() -> None:
     ap.add_argument("--fill", action="store_true")
     ap.add_argument("--dump2", type=Path, default=None, help="training pairs for the learned refinement: render, warped sources, visibility, real frame (uint8)")
     ap.add_argument("--oracle-depth", action="store_true", help="DIAGNOSTIC (cheats): per-pixel depth chosen with the real frame; an upper bound for what better depth could give")
+    ap.add_argument("--dump3", type=Path, default=None, help="diagnostics for the blur study (single source): render, real frame, plain source photo, magnification of the warp, splat coverage, depth")
     ap.add_argument("--dump", type=Path, default=None)
     ap.add_argument("--save", type=Path, default=None)
     ap.add_argument("--out", type=Path, default=None)
@@ -154,6 +156,17 @@ def main() -> None:
             out, D = render_multi(Ta, srcs, K, (480, 640), hood_t, mode=a.mode, refine=a.depth_refine, fill_mask=np.ones_like(keep) if a.fill else None, rel_range=a.rel_range, prior=a.prior)
         cp = min(range(len(idx)), key=lambda q: np.linalg.norm(cams[a.source][idx[q]][:3, 3] - Ta[:3, 3]))
         copy = img(a.source, idx[cp]).astype(np.float32) / 255
+        if a.dump3 is not None:
+            c0 = idx[0]
+            Sc = cams[a.source][c0]
+            vv, uu = np.mgrid[0:480, 0:640]
+            rays = np.stack([(uu - K[0, 2]) / K[0, 0], (vv - K[1, 2]) / K[1, 1], np.ones((480, 640))], -1)
+            Xw = (rays * D[..., None]) @ Ta[:3, :3].T + Ta[:3, 3]
+            z_src = ((Xw - Sc[:3, 3]) @ Sc[:3, :3])[..., 2]
+            dd, vd = source_depth(c0)
+            _, cov = splat_depth([(Sc, dd, vd)], Ta, K, (480, 640), return_cover=True)
+            a.dump3.mkdir(parents=True, exist_ok=True)
+            np.savez_compressed(a.dump3 / f"f{i:04d}.npz", gt=(gt * 255).astype(np.uint8), render=(np.clip(out, 0, 1) * 255).astype(np.uint8), plain=(img(a.source, c0)).astype(np.uint8), mag=(z_src / np.maximum(D, 1e-3)).astype(np.float16), cover=cov.cpu().numpy(), depth=D.astype(np.float16), dist=float(np.linalg.norm(Sc[:3, 3] - Ta[:3, 3])))
         if a.dump2 is not None:
             _, _, wc, wv = render_multi(Ta, srcs, K, (480, 640), hood_t, mode=a.mode, refine=a.depth_refine, fill_mask=np.ones_like(keep), match_exposure=a.exposure, return_warps=True)
             pad = 3 - wc.shape[0]
