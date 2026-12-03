@@ -144,7 +144,7 @@ def blend_at_depth(depth: torch.Tensor, target_cam, src_cams, src_imgs, K, src_m
 
 
 @torch.no_grad()
-def splat_depth(refs: list, target_cam: np.ndarray, K: np.ndarray, size: tuple, far: float = 200.0, fill_iters: int = 4) -> torch.Tensor:
+def splat_depth(refs: list, target_cam: np.ndarray, K: np.ndarray, size: tuple, far: float = 200.0, fill_iters: int = 4, return_cover: bool = False):
     """Depth of the TARGET view by forward-warping the depth maps of reference views (depth image based rendering).
     refs: list of (cam [4, 4] world <- camera, depth [H, W] float, valid [H, W] bool).  Every valid reference pixel is back-projected, moved into the target camera and written to the nearest target
     pixel; where several land on one pixel the NEAREST surface wins (z-buffer).  Small cracks (the surface is magnified in the target) and disocclusions are filled with the FARTHEST valid
@@ -168,10 +168,12 @@ def splat_depth(refs: list, target_cam: np.ndarray, K: np.ndarray, size: tuple, 
         ok = torch.as_tensor(valid, device=dev) & (z > 0.5) & (ui >= 0) & (ui < W) & (vi >= 0) & (vi < H)
         buf.scatter_reduce_(0, (vi * W + ui)[ok], z[ok], reduce="amin", include_self=True)
     D = buf.view(H, W)
+    cover = torch.isfinite(D)                                   # pixels that received a real surface (before crack / disocclusion filling)
     for _ in range(fill_iters):
         empty = torch.isinf(D)
         if not bool(empty.any()):
             break
         nb = F.max_pool2d(torch.where(empty, torch.full_like(D, -1.0), D)[None, None], 3, 1, 1)[0, 0]
         D = torch.where(empty & (nb > 0), nb, D)
-    return torch.where(torch.isinf(D), torch.full_like(D, far), D)
+    out = torch.where(torch.isinf(D), torch.full_like(D, far), D)
+    return (out, cover) if return_cover else out

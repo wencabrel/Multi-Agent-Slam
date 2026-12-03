@@ -96,15 +96,23 @@ def choose_sources(cams: list, target_cam: np.ndarray, max_dist: float = 4.0, ma
     return out
 
 
-def render_multi(target_cam, srcs: list, K, size, hood_t, mode: str = "robust", sharp: float = 0.04, refine: bool = False, fill_mask: np.ndarray | None = None, match_exposure: bool = False, **refine_kw):
+def render_multi(target_cam, srcs: list, K, size, hood_t, mode: str = "robust", sharp: float = 0.04, refine: bool = False, oracle_rgb=None, fill_mask: np.ndarray | None = None, match_exposure: bool = False, return_warps: bool = False, **refine_kw):
     """srcs: list of (cam, bgr_image uint8 [H, W, 3], depth [H, W], valid [H, W]).  -> (image [H, W, 3] float BGR in [0, 1], coverage [H, W] bool = some source sees the point)"""
     refs = [(c, d, v) for c, _, d, v in srcs]
     D = splat_depth(refs, target_cam, K, size)
     imgs = torch.stack([torch.from_numpy(np.ascontiguousarray(im[..., ::-1])).permute(2, 0, 1).float().cuda() / 255.0 for _, im, _, _ in srcs])
     cams = [c for c, _, _, _ in srcs]
     if refine:
-        D = refine_depth(D, target_cam, cams, imgs, K, hood_t[None].expand(len(srcs), -1, -1), **refine_kw)
+        D = refine_depth(D, target_cam, cams, imgs, K, hood_t[None].expand(len(srcs), -1, -1), oracle_rgb=oracle_rgb, **refine_kw)
     masks = hood_t[None].expand(len(srcs), -1, -1)
+    if mode == "layered":
+        img = render_layered(target_cam, srcs, K, size, hood_t)
+        if fill_mask is not None:
+            img = fill_holes(img, fill_mask)
+        if return_warps:
+            col, val = warp_sources(D, target_cam, cams, imgs, K, masks)
+            return img, D.cpu().numpy(), col.cpu().numpy(), val.cpu().numpy()
+        return img, D.cpu().numpy()
     if match_exposure:
         imgs = imgs * exposure_gains(D, target_cam, cams, imgs, K, masks)[:, :, None, None]
     if mode == "mix":                                           # mean of the sharp (nearest-source) and the averaged (robust) rendering: lower squared error where the geometry is uncertain (foliage)
@@ -114,11 +122,14 @@ def render_multi(target_cam, srcs: list, K, size, hood_t, mode: str = "robust", 
     img = np.ascontiguousarray(out.permute(1, 2, 0).cpu().numpy()[..., ::-1])
     if fill_mask is not None:
         img = fill_holes(img, fill_mask)
+    if return_warps:
+        col, val = warp_sources(D, target_cam, cams, imgs, K, masks)
+        return img, D.cpu().numpy(), col.cpu().numpy(), val.cpu().numpy()
     return img, D.cpu().numpy()
 
 
 @torch.no_grad()
-def refine_depth(depth: torch.Tensor, target_cam, src_cams, src_imgs: torch.Tensor, K, src_masks=None, rel_range: float = 0.3, n_cand: int = 21, win: int = 5, prior: float = 0.02):
+def refine_depth(depth: torch.Tensor, target_cam, src_cams, src_imgs: torch.Tensor, K, src_masks=None, rel_range: float = 0.3, n_cand: int = 21, win: int = 5, prior: float = 0.02, oracle_rgb: torch.Tensor | None = None):
     """Cross-source depth refinement (sources only, the target photograph is never used).  The forward-warped depth is a good prior but wrong where the flow depth of a source was wrong.  For every target
     pixel, depths d0 * (1 + delta), delta in [-rel_range, rel_range], are tried; the cost of a candidate is the colour disagreement between the best-agreeing PAIR of sources that see the point (so a source looking
     at an occluder does not spoil it), box-filtered over `win` pixels, plus `prior` * |delta| (stay with the prior unless the sources clearly prefer another depth).  -> refined depth [H, W]."""
@@ -144,7 +155,11 @@ def refine_depth(depth: torch.Tensor, target_cam, src_cams, src_imgs: torch.Tens
         val = ((z > 0.2) & (u >= 0) & (u <= W - 1) & (v >= 0) & (v <= H - 1)).float()[:, None]
         if ok_src is not None:
             val = val * (F.grid_sample(ok_src, grid, mode="nearest", padding_mode="zeros", align_corners=True) > 0.5).float()
-        c = _subset_cost(col, val)
+        if oracle_rgb is not None:                      # DIAGNOSTIC ONLY (uses the real target frame): the best-matching visible source per pixel
+            dd = (col - oracle_rgb[None]).abs().mean(1)
+            c = torch.where(val[:, 0] > 0, dd, torch.full_like(dd, 1.0)).min(0).values
+        else:
+            c = _subset_cost(col, val)
         c = F.avg_pool2d(c[None, None], win, 1, win // 2, count_include_pad=False)[0, 0] + prior * dl.abs()
         better = c < best
         best = torch.where(better, c, best)
@@ -195,3 +210,50 @@ def exposure_gains(depth: torch.Tensor, target_cam, src_cams, src_imgs: torch.Te
         for c in range(3):
             gains[sidx, c] = (mean_o[c][m] / col[sidx, c][m].clamp_min(1e-3)).median()
     return gains.clamp(lo, hi)
+
+
+@torch.no_grad()
+def warp_sources(depth: torch.Tensor, target_cam, src_cams, src_imgs: torch.Tensor, K, src_masks=None):
+    """Every source photograph sampled into the target view at `depth` -> (colours [S, 3, H, W] RGB in [0, 1], visibility [S, H, W] in {0, 1}).  Input of the learned refinement (core/rendering/refine_net.py)."""
+    dev = src_imgs.device
+    S, _, H, W = src_imgs.shape
+    Kt = torch.tensor(K, dtype=torch.float32, device=dev)
+    vs, us = torch.meshgrid(torch.arange(H, device=dev, dtype=torch.float32), torch.arange(W, device=dev, dtype=torch.float32), indexing="ij")
+    rays = torch.stack([(us - Kt[0, 2]) / Kt[0, 0], (vs - Kt[1, 2]) / Kt[1, 1], torch.ones_like(us)], -1)
+    rel = torch.linalg.inv(torch.tensor(np.stack(src_cams), dtype=torch.float32, device=dev)) @ torch.tensor(target_cam, dtype=torch.float32, device=dev)
+    Xs = torch.einsum("sij,hwj->shwi", rel[:, :3, :3], rays * depth[..., None]) + rel[:, :3, 3][:, None, None, :]
+    z = Xs[..., 2]
+    u = Xs[..., 0] / z.clamp_min(1e-3) * Kt[0, 0] + Kt[0, 2]
+    v = Xs[..., 1] / z.clamp_min(1e-3) * Kt[1, 1] + Kt[1, 2]
+    grid = torch.stack([2.0 * u / (W - 1) - 1.0, 2.0 * v / (H - 1) - 1.0], -1)
+    col = F.grid_sample(src_imgs, grid, mode="bilinear", padding_mode="zeros", align_corners=True)
+    val = ((z > 0.2) & (u >= 0) & (u <= W - 1) & (v >= 0) & (v <= H - 1)).float()
+    if src_masks is not None:
+        val = val * (F.grid_sample((~src_masks).float()[:, None], grid, mode="nearest", padding_mode="zeros", align_corners=True)[:, 0] > 0.5).float()
+    return col, val
+
+
+@torch.no_grad()
+def render_layered(target_cam, srcs: list, K, size, hood_t, grow: int = 2) -> np.ndarray:
+    """Per-source rendering with fall-back, instead of one merged depth.  Measured (NTU loop2 cross-session, 2026-12-03): 1 source 17.55 dB, 2 sources 17.21, 3 sources 16.63 with the merged z-buffer + colour-consensus
+    blend: a wrong depth from ANY source contaminates every pixel (flying pixels in foliage win the z-buffer), and the colour gate then picks colours by agreement with that wrong depth (ghosts, doubled edges).
+    Here each source is forward-warped with ITS OWN depth only (self-consistent with its own colours), sources are visited from the nearest camera outward, and a farther source is used only where all nearer
+    ones have no surface (hole, disocclusion, outside their image).  `grow` px dilation of the covered area includes the cracks that the splat fills.  -> BGR float image [H, W, 3], zeros where no source covers."""
+    H, W = size
+    order = sorted(range(len(srcs)), key=lambda q: np.linalg.norm(srcs[q][0][:3, 3] - target_cam[:3, 3]))
+    out = torch.zeros(3, H, W, device="cuda")
+    done = torch.zeros(H, W, dtype=torch.bool, device="cuda")
+    for rank, q in enumerate(order):
+        cam, im, depth, valid = srcs[q]
+        D, cover = splat_depth([(cam, depth, valid)], target_cam, K, size, return_cover=True)
+        cover = F.max_pool2d(cover[None, None].float(), 2 * grow + 1, 1, grow)[0, 0] > 0
+        t = torch.from_numpy(np.ascontiguousarray(im[..., ::-1])).permute(2, 0, 1).float().cuda()[None] / 255.0
+        col = blend_at_depth(D, target_cam, [cam], t, K, src_masks=hood_t[None], mode="robust")
+        if rank == 0:
+            out = col.clone()                                      # the nearest source everywhere, disocclusions stretched with its own background (scores better than inpainting them)
+            done = cover & (col.sum(0) > 0)
+            continue
+        take = cover & ~done & (col.sum(0) > 0)
+        out = torch.where(take[None], col, out)
+        done |= take
+    return np.ascontiguousarray(out.permute(1, 2, 0).cpu().numpy()[..., ::-1])

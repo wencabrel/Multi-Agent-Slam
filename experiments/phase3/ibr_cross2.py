@@ -51,6 +51,8 @@ def main() -> None:
     ap.add_argument("--prior", type=float, default=0.02)
     ap.add_argument("--exposure", action="store_true")
     ap.add_argument("--fill", action="store_true")
+    ap.add_argument("--dump2", type=Path, default=None, help="training pairs for the learned refinement: render, warped sources, visibility, real frame (uint8)")
+    ap.add_argument("--oracle-depth", action="store_true", help="DIAGNOSTIC (cheats): per-pixel depth chosen with the real frame; an upper bound for what better depth could give")
     ap.add_argument("--dump", type=Path, default=None)
     ap.add_argument("--save", type=Path, default=None)
     ap.add_argument("--out", type=Path, default=None)
@@ -135,11 +137,13 @@ def main() -> None:
             continue
         shift = float(np.linalg.norm(Ta[:3, 3] - Tt[:3, 3]))
         idx = [j for j in pick(Ta, i, max_dist=a.max_dist, n_src=a.n_src, max_head_deg=a.max_head, behind=tuple(a.behind) if a.behind else None) if source_depth(j) is not None]
-        if len(idx) < 2:
+        if len(idx) < 1:
             continue
         srcs = [(cams[a.source][j], img(a.source, j), *source_depth(j)) for j in idx]
-        out, D = render_multi(Ta, srcs, K, (480, 640), hood_t, mode=a.mode, refine=a.depth_refine, fill_mask=np.ones_like(keep) if a.fill else None, match_exposure=a.exposure, rel_range=a.rel_range, prior=a.prior)
+        orc = torch.from_numpy(np.ascontiguousarray(img(a.target, i)[..., ::-1])).permute(2, 0, 1).float().cuda() / 255.0 if a.oracle_depth else None
+        out, D = render_multi(Ta, srcs, K, (480, 640), hood_t, mode=a.mode, refine=a.depth_refine or a.oracle_depth, oracle_rgb=orc, fill_mask=np.ones_like(keep) if a.fill else None, match_exposure=a.exposure, rel_range=a.rel_range, prior=a.prior)
         gt = img(a.target, i).astype(np.float32) / 255
+        warps = None
         res_px = []
         for _ in range(a.refine):
             Tn, r1, r0 = refine_by_flow(out, img(a.target, i), D, Ta, K, valid=keep)
@@ -150,6 +154,13 @@ def main() -> None:
             out, D = render_multi(Ta, srcs, K, (480, 640), hood_t, mode=a.mode, refine=a.depth_refine, fill_mask=np.ones_like(keep) if a.fill else None, rel_range=a.rel_range, prior=a.prior)
         cp = min(range(len(idx)), key=lambda q: np.linalg.norm(cams[a.source][idx[q]][:3, 3] - Ta[:3, 3]))
         copy = img(a.source, idx[cp]).astype(np.float32) / 255
+        if a.dump2 is not None:
+            _, _, wc, wv = render_multi(Ta, srcs, K, (480, 640), hood_t, mode=a.mode, refine=a.depth_refine, fill_mask=np.ones_like(keep), match_exposure=a.exposure, return_warps=True)
+            pad = 3 - wc.shape[0]
+            wc = np.concatenate([wc, np.zeros((pad,) + wc.shape[1:], wc.dtype)]) if pad > 0 else wc[:3]
+            wv = np.concatenate([wv, np.zeros((pad,) + wv.shape[1:], wv.dtype)]) if pad > 0 else wv[:3]
+            a.dump2.mkdir(parents=True, exist_ok=True)
+            np.savez_compressed(a.dump2 / f"{a.target}_{a.source}_{i:04d}.npz", gt=(gt * 255).astype(np.uint8), render=(np.clip(out, 0, 1) * 255).astype(np.uint8), warps=(np.clip(wc, 0, 1) * 255).astype(np.uint8), vis=wv.astype(np.uint8), pos=Ta[:3, 3].astype(np.float32), frame=i, session=a.target)
         if a.dump is not None:
             a.dump.mkdir(parents=True, exist_ok=True)
             np.savez_compressed(a.dump / f"f{i:04d}.npz", gt=gt, ours=out, copy=copy)
