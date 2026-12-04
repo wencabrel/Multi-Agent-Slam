@@ -45,8 +45,22 @@ sp = _load(HERE.parent / "phase6/superdr_pair_eval.py", "superdr_pair_eval")
 pc, se = sp.pc, sp.se
 
 
-def fuse_pair(cache: Path, a: str, b: str, M: int = 128):
-    """The Phase 6 steps of superdr_pair_eval.main, returning the poses: -> (SA, SB, Pb (placement), Pf (fused) or None, info)."""
+def consistent_edges(P, inter, tol_m: float = 30.0, tol_deg: float = 15.0):
+    """the edges that agree with the placement P (same tolerances as place_sessions): edge (owner, node_o, other, node_t, z) holds if compose(P[owner][node_o], z) lands on P[other][node_t]"""
+    keep = []
+    for e in inter:
+        pred = compose(P[e[0]][e[1]], e[4])
+        tgt = P[e[2]][e[3]]
+        if np.hypot(*(pred[:2] - tgt[:2])) < tol_m and abs(np.angle(np.exp(1j * (pred[2] - tgt[2])))) < np.radians(tol_deg):
+            keep.append(e)
+    return keep
+
+
+def fuse_pair(cache: Path, a: str, b: str, M: int = 128, accept: str = "phase6", min_support: int = MIN_SUPPORT):
+    """The Phase 6 steps of superdr_pair_eval.main, returning the poses: -> (SA, SB, Pb (placement), Pf (fused) or None, info).
+    accept = "phase6": a query is accepted when contrast >= 3 AND >= 4 of its 5 best candidates agree (the Phase 6 rule);
+    accept = "consensus": contrast >= 3 only (the agreement test needs a long overlap and rejects confident matches at the edge of a narrow one: measured 2026-12-04 on the pseudo-agent splits, 35 of 62
+    correct matches kept, 10 wrong kept); the placement consensus (>= MIN_SUPPORT edges agreeing on one offset) decides, and only the edges consistent with it go to the drift-field fusion."""
     SA, SB = sp.session(cache, a), sp.session(cache, b)
     sess = [SA, SB]
     inter = []
@@ -64,18 +78,21 @@ def fuse_pair(cache: Path, a: str, b: str, M: int = 128):
             D = 1.0 - fa @ fb.T
             pc.K_CAND = min(30, D.shape[1])
             cons = pc.constraints(pc.windows_points(ZA, M), pc.windows_points(ZB, M), D, {"p": ZB["p"], "R": ZB["R"]})
-            inter += [(ib, int(k), ia, int(q), zz) for q, k, zz, s, c, ag in cons if c >= 3 and ag >= min(4, pc.K_CAND)]
-    info = {"accepted_edges": len(inter)}
+            inter += [(ib, int(k), ia, int(q), zz) for q, k, zz, s, c, ag in cons if c >= 3 and (accept == "consensus" or ag >= min(4, pc.K_CAND))]
+    info = {"accepted_edges": len(inter), "accept_rule": accept}
     P0 = [SA["pose"].copy(), SB["pose"].copy()]
     odo = [[(k, k + 1, relative(p[k], p[k + 1]), *sp.ODO) for k in range(len(p) - 1)] for p in P0]
     if len(inter) < 3:
         info["verdict"] = "fewer than 3 accepted edges: not fused"
         return SA, SB, None, None, info
-    Pb, support = place_sessions(P0, inter, min_support=MIN_SUPPORT, return_support=True)
+    Pb, support = place_sessions(P0, inter, min_support=min_support, return_support=True)
     info["placement_support_edges"] = {str(k): int(v) for k, v in support.items()}
-    if any(v < MIN_SUPPORT for v in support.values()) or 1 not in support:
-        info["verdict"] = f"insufficient evidence: placement supported by {support.get(1, 0)} edges (< {MIN_SUPPORT}); not fused"
+    if any(v < min_support for v in support.values()) or 1 not in support:
+        info["verdict"] = f"insufficient evidence: placement supported by {support.get(1, 0)} edges (< {min_support}); not fused"
         return SA, SB, None, None, info
+    if accept == "consensus":
+        inter = consistent_edges(Pb, inter)
+        info["edges_consistent_with_placement"] = len(inter)
     Pf = optimise_fields(Pb, odo, [Edge(e[0], e[1], e[2], e[3], e[4], *sp.INTER) for e in inter], sp.KNOT)
     return SA, SB, Pb, Pf, info
 
@@ -192,15 +209,24 @@ def main() -> None:
     ap.add_argument("--day", required=True)
     ap.add_argument("--night", required=True)
     ap.add_argument("--out", type=Path, default=Path("outputs/phase65"))
+    ap.add_argument("--ref-day", default=None, help="sequence whose LiDAR reference scores session A (default: its name)")
+    ap.add_argument("--ref-night", default=None, help="sequence whose LiDAR reference scores session B (default: its name)")
+    ap.add_argument("--accept", choices=("phase6", "consensus"), default="phase6", help="association acceptance rule, see fuse_pair")
+    ap.add_argument("--min-support", type=int, default=MIN_SUPPORT, help="edges that must agree on the placement (default: the Phase 6 value; lowering it is a SENSITIVITY test, not a new default)")
+    ap.add_argument("--same-world", action="store_true", help="the two sessions are cut from ONE recording (pseudo-agents): same reference world, no night -> day registration")
     a = ap.parse_args()
     repo = a.repo.resolve()
-    SA, SB, Pb, Pf, info = fuse_pair(a.cache, a.day, a.night)
+    refd, refn = a.ref_day or a.day, a.ref_night or a.night
+    SA, SB, Pb, Pf, info = fuse_pair(a.cache, a.day, a.night, accept=a.accept, min_support=a.min_support)
     print(json.dumps(info), flush=True)
-    to_day, reg = night_to_day_per_scan(repo, a.night)
+    if a.same_world:
+        to_day, reg = None, {"same_world": True}
+    else:
+        to_day, reg = night_to_day_per_scan(repo, a.night)
     info["night_registration"] = reg
     tA, tB = SA["frames"]["t"], SB["frames"]["t"]
-    refA = ref_pose_at(repo, a.day, tA)
-    refB = ref_pose_at(repo, a.night, tB, to_day)
+    refA = ref_pose_at(repo, refd, tA)
+    refB = ref_pose_at(repo, refn, tB, to_day)
     # odometry-frame transforms (identity), placement and fused
     ident = lambda S: np.zeros((len(S["frames"]["t"]), 3))
     sources = {"odometry": (ident(SA), ident(SB))}
@@ -216,7 +242,7 @@ def main() -> None:
         G = np.stack([compose(ref[f], inverse(np.array([fr["p"][f][0], fr["p"][f][1], np.arctan2(fr["R"][f][1, 0], fr["R"][f][0, 0])]))) for f in range(len(fr["R"]))])
         return radar_world(S, G)[0]
     orA, orB = voxels(oracle(SA, refA)), voxels(oracle(SB, refB))
-    ref_vox = np.unique(np.concatenate([lidar_structure(repo, a.day, None), lidar_structure(repo, a.night, to_day)]), axis=0)
+    ref_vox = lidar_structure(repo, refd, None) if (a.same_world and refd == refn) else np.unique(np.concatenate([lidar_structure(repo, refd, None), lidar_structure(repo, refn, to_day)]), axis=0)
     treeA, treeB = cKDTree(orA), cKDTree(orB)
     dA, dB = treeA.query(ref_vox)[0], treeB.query(ref_vox)[0]
     cover_union, cover_overlap = (dA < COVER_M) | (dB < COVER_M), (dA < COVER_M) & (dB < COVER_M)
@@ -242,6 +268,8 @@ def main() -> None:
         pa, pb = world[k][0][1], world[k][1][1]
         R, t = umeyama2d(np.concatenate([pa, pb]), np.concatenate([refA[:, :2], refB[:, :2]]))
         maps[f"{k}: {a.day} + {a.night}"] = voxels(apply(R, t, np.concatenate([world[k][0][0], world[k][1][0]])))
+    if a.same_world:                                              # baseline: concatenation without any registration (each agent keeps its own odometry frame; one alignment, A's, applied to both)
+        maps["naive concatenation (own frames, A's alignment)"] = voxels(np.concatenate([apply(Ra, ta, world["odometry"][0][0]), apply(Ra, ta, world["odometry"][1][0])]))
     maps["oracle (reference poses): both sessions"] = np.unique(np.concatenate([orA, orB]), axis=0)
     for region, cover in (("union", cover_union), ("overlap", cover_overlap)):
         res["fscore"][region] = {}
