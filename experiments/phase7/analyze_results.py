@@ -5,6 +5,10 @@ Tables (written to outputs/phase7/):
   T2 association   : accepted edges / supporting queries and whether the pair was fused, per acceptance rule                                          (experiments/phase65/killer_demo.py --accept ...)
   T3 fusion        : map F-score at 1 m against the LiDAR reference: union score and PER-SESSION score, placement vs fused, per variant
   T4 baselines     : best single session, naive concatenation (field-of-view agents), rigid placement, fused, oracle (reference poses), with the ratios the guideline asks for
+  T5 ablation      : the final pipeline with ONE component removed at a time (heading fix, vote association, tight vote tolerance, local drift field, the fusion step itself); per-session map F-score
+                     (experiments/phase65/killer_demo.py runs in outputs/phase7/ablation/; the guideline's own ablations (clusters, mining, FIM) do not apply: those components are not in the method that works)
+  T6 bandwidth     : bytes per second per session from packed messages (experiments/phase7/bytes_super4dr.py)
+  T7 headroom      : per-session F of placement / fused / the same fusion with PERFECT edges / the oracle (reference poses): how much can relative inter-session edges still gain? (experiments/phase7/headroom.py)
 Figure: per-session F-score, placement vs fused (outputs/phase7/fig_per_session_fscore.png).
 Check : a reproducibility check, two independent runs of the same configuration must give identical numbers.
 
@@ -67,8 +71,8 @@ def table_odometry() -> list[dict]:
     rows = []
     for seq in ("canteen", "canteen_night", "library", "library_night"):
         row = {"sequence": seq}
-        for att in ("ahrs", "gyrobias"):
-            f = REPO / f"outputs/phase65/rio_{seq}_{att}.npz"
+        for att, fname in (("IMU heading, free velocity", "ahrs_free"), ("IMU heading + velocity prior", "ahrs"), ("heading fix, free velocity", "gyrobias_free"), ("heading fix + velocity prior", "gyrobias")):
+            f = REPO / f"outputs/phase65/rio_{seq}_{fname}.npz"
             if not f.exists():
                 row[f"{att} horizontal ATE m"] = row[f"{att} 3-D ATE m"] = NA
                 continue
@@ -150,6 +154,76 @@ def table_baselines(variant: str = "vote, local field") -> list[dict]:
     return rows
 
 
+ABLATION_DIRS = {                                   # every row except "- velocity prior" was run with the velocity prior in the odometry (outputs/phase7/ablation2, outputs/phase7/velprior)
+    "full pipeline": lambda pair: f"outputs/phase7/velprior/{TAGS[pair]}",
+    "- fusion step (rigid placement only)": lambda pair: f"outputs/phase7/velprior/{TAGS[pair]}",
+    "- velocity prior (free 3-D Doppler velocity)": lambda pair: PAIRS[pair]["dirs"]["vote, local field"],
+    "- local field (Phase 6 world field)": lambda pair: f"outputs/phase7/ablation2/world_{TAGS[pair]}",
+    "- tight vote tolerance (30 m / 15 deg)": lambda pair: f"outputs/phase7/ablation2/tol30_{TAGS[pair]}",
+    "- vote association (Phase 6 acceptance rule)": lambda pair: f"outputs/phase7/ablation2/no_vote_{TAGS[pair]}",
+    "- heading fix (IMU heading, day/night pairs)": lambda pair: f"outputs/phase7/ablation2/ahrs_{TAGS[pair]}",
+}
+TAGS = {"library day/night": "library_dn", "canteen day/night": "canteen_dn", "FOV library": "fov_library", "FOV canteen": "fov_canteen"}
+
+
+def _per_session_mean(d: dict, which: str):
+    ps = d.get("fscore_per_session") if d else None
+    if not ps or which not in ps:
+        return None
+    return sum(v["fscore"] for v in ps[which].values()) / len(ps[which])
+
+
+def table_ablation() -> list[dict]:
+    rows = []
+    for pair in PAIRS:
+        full = None
+        for comp, dirf in ABLATION_DIRS.items():
+            p = REPO / dirf(pair) / PAIRS[pair]["fn"]
+            d = json.loads(p.read_text()) if p.exists() else None
+            which = "placement" if comp.startswith("- fusion") else "fused"
+            val = _per_session_mean(d, which)
+            if comp == "full pipeline":
+                full = val
+            i = d["info"] if d else {}
+            fused = "n/a (not run)" if d is None else ("yes" if "verdict" not in i else "NOT fused")
+            rows.append({"pair": pair, "variant": comp, "fused": fused, "supporting queries / edges": (i.get("placement_support_edges") or {}).get("1", NA) if d else NA,
+                         "per-session mean F (final map)": round(val, 3) if val is not None else NA,
+                         "change vs full pipeline": round(val - full, 3) if (val is not None and full is not None) else NA})
+    return rows
+
+
+def table_bandwidth() -> list[dict]:
+    p = REPO / "outputs/phase7/bytes_super4dr.json"
+    if not p.exists():
+        return []
+    rows = []
+    for pair, rep in json.loads(p.read_text()).items():
+        for sid, v in rep["sessions"].items():
+            rows.append({"pair": pair, "session": sid, "keyframes": v["keyframes"], "duration s": v["duration_s"], "bytes / keyframe broadcast": v["bytes_per_keyframe_broadcast"],
+                         "online KB/s median": v["online_KB_per_s"]["median"], "online KB/s p95": v["online_KB_per_s"]["p95"], "online KB/s max": v["online_KB_per_s"]["max"], "edge messages": v["edge_messages"],
+                         "total avg KB/s incl. ADMM consolidation (Phase 6 solver)": v["total_avg_KB_per_s"], "budget (median <= 10 KB/s)": "met" if v["online_KB_per_s"]["median"] <= 10 else "NOT met"})
+    return rows
+
+
+def table_headroom() -> list[dict]:
+    p = REPO / "outputs/phase7/headroom.json"
+    if not p.exists():
+        return []
+    rows = []
+    for pair, variants in json.loads(p.read_text()).items():
+        sessions = list(variants["placement"])
+        for s in sessions:
+            row = {"pair": pair, "session": s}
+            for v, d in variants.items():
+                row["perfect edges (pipeline pairs)" if v.startswith("perfect edges, same") else "perfect edges (dense pairs)" if v.startswith("perfect edges, dense") else v] = d[s]["union"]
+            orc, pl = variants["oracle (reference poses)"][s]["union"], variants["placement"][s]["union"]
+            best_perfect = max(d[s]["union"] for v, d in variants.items() if v.startswith("perfect"))
+            row["headroom (oracle - placement)"] = round(orc - pl, 3)
+            row["share of the headroom the best perfect edges close"] = f"{100 * (best_perfect - pl) / (orc - pl):.0f}%" if orc - pl > 0.005 else NA
+            rows.append(row)
+    return rows
+
+
 def reproducibility_check() -> list[str]:
     """two independent runs of the same configuration (vote, world field) must give the same numbers"""
     msgs = []
@@ -224,7 +298,7 @@ def main() -> None:
     ap.add_argument("--out", type=Path, default=REPO / "outputs/phase7")
     a = ap.parse_args()
     a.out.mkdir(parents=True, exist_ok=True)
-    tables = {"T1_odometry": table_odometry(), "T2_association": table_association(), "T3_fusion": table_fusion(), "T4_baselines": table_baselines()}
+    tables = {"T1_odometry": table_odometry(), "T2_association": table_association(), "T3_fusion": table_fusion(), "T4_baselines": table_baselines(), "T5_ablation": table_ablation(), "T6_bandwidth": table_bandwidth(), "T7_headroom": table_headroom()}
     for name, rows in tables.items():
         print(f"\n## {name}\n{write_table(a.out, name, rows)}")
     (a.out / "results.json").write_text(json.dumps(tables, indent=1, default=str))

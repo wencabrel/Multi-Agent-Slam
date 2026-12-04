@@ -55,3 +55,35 @@ def test_the_map_cost_finds_the_gyro_bias_without_any_reference():
         assert abs(b - bias) < 0.02, (bias, b)
         cells = dict(curve)
         assert cells[min(cells, key=lambda x: abs(x - bias))] < cells[min(cells, key=lambda x: abs(x - (bias + 0.2)))]    # the right bias gives a sharper map than a wrong one
+
+
+def _radar_frame(v_true, n=300, elev_spread_deg=0.0, noise=0.05, seed=0):
+    """one synthetic radar frame of static points seen with ego velocity v_true: Doppler = -(u . v) + noise"""
+    rng = np.random.default_rng(seed)
+    az = rng.uniform(-60, 60, n) * np.pi / 180
+    el = rng.normal(0, elev_spread_deg, n) * np.pi / 180
+    r = rng.uniform(5, 80, n)
+    xyz = np.stack([r * np.cos(el) * np.cos(az), r * np.cos(el) * np.sin(az), r * np.sin(el)], 1)
+    u = xyz / np.linalg.norm(xyz, axis=1, keepdims=True)
+    vel = -(u @ v_true) + rng.normal(0, noise, n)
+    return {"xyz": xyz.astype(np.float32), "velocity": vel.astype(np.float32), "offsets": np.array([0, n])}
+
+
+def test_ground_robot_prior_fixes_the_unobservable_vertical_velocity_and_lets_good_geometry_win():
+    v_true = np.array([1.5, 0.05, 0.0])
+    # all points in the horizontal plane (elevation spread 0.1 deg): the vertical velocity is unobservable, the free fit returns noise
+    err_free, err_prior, vz_free, vz_prior = [], [], [], []
+    for seed in range(20):
+        fr = _radar_frame(v_true, elev_spread_deg=0.1, noise=0.1, seed=seed)
+        vf, vp = rio.ego_velocities(fr)[0], rio.ego_velocities_prior(fr)[0]
+        err_free.append(np.linalg.norm(vf[:2] - v_true[:2])); err_prior.append(np.linalg.norm(vp[:2] - v_true[:2])); vz_free.append(abs(vf[2])); vz_prior.append(abs(vp[2]))
+    assert np.median(vz_prior) < 0.1 < np.median(vz_free)                          # the prior keeps the vertical component physical where the data cannot determine it
+    assert np.median(err_prior) <= np.median(err_free)                             # and the forward / lateral estimate is not worse
+    # well-conditioned geometry (wide elevation spread) with a real vertical speed: the data must win over the prior
+    fr = _radar_frame(np.array([1.5, 0.3, 0.4]), elev_spread_deg=15.0, noise=0.02, seed=1)
+    vp = rio.ego_velocities_prior(fr)[0]
+    assert abs(vp[2] - 0.4) < 0.12 and abs(vp[1] - 0.3) < 0.12, vp
+    # the static points returned are the same inliers as the free fit
+    s1, s2 = [], []
+    rio.ego_velocities(fr, s1); rio.ego_velocities_prior(fr, s2)
+    assert len(s1[0]) == len(s2[0])

@@ -54,6 +54,34 @@ def ego_velocities(radar, static_out: list | None = None) -> np.ndarray:
     return v
 
 
+def ego_velocities_prior(radar, static_out: list | None = None, sigma_lat: float = 0.1, sigma_vert: float = 0.1, sigma_floor: float = 0.05) -> np.ndarray:
+    """per-frame ego velocity with a GROUND-ROBOT PRIOR: the MAP estimate from the Doppler inliers (the same inliers as ego_velocities) with a zero-mean Gaussian prior on the lateral and vertical components,
+        min_v  sum_i (u_i . v + vr_i)^2 / s_r^2 + v_y^2 / sigma_lat^2 + v_z^2 / sigma_vert^2,        s_r = the frame's own residual scale (MAD of the inliers, floor sigma_floor).
+    Measured 2026-12-04 (four Super4DR sequences, scored against the LiDAR reference): the free fit has a vertical velocity of 1.1 / 1.0 m/s rms on the two day runs (true: 0.1; the radar sees little elevation
+    spread) and a lateral rms of 0.25 m/s on library (true 0.13); well-conditioned frames are dominated by the data, ill-conditioned frames fall back to the prior.  Horizontal ATE canteen 1.45 -> 0.87 m,
+    library 4.93 -> 3.59 m, nights unchanged; flat for sigma 0.05-0.2 m/s (0.1 = the measured lateral / vertical speeds of the platform: 0.07-0.18 m/s rms).  Forcing the components to exactly zero is worse
+    on the night runs (0.43 -> 1.12 m): the lateral velocity has a real part."""
+    xyz, vel, off = radar["xyz"], radar["velocity"], radar["offsets"]
+    v = np.full((len(off) - 1, 3), np.nan)
+    for f in range(len(off) - 1):
+        s = slice(off[f], off[f + 1])
+        P, V = xyz[s].astype(float), vel[s].astype(float)
+        r = p5odo.scan_lsq(P, V)
+        if r is not None and r[0] is not None:
+            v0, keep = r
+            u = P[keep] / np.linalg.norm(P[keep], axis=1, keepdims=True)
+            b = -V[keep]
+            sr = max(1.4826 * np.median(np.abs(u @ v0 - b)), sigma_floor)
+            A = u.T @ u / sr**2 + np.diag([0.0, 1.0 / sigma_lat**2, 1.0 / sigma_vert**2])
+            v[f] = np.linalg.solve(A, u.T @ b / sr**2)
+        if static_out is not None:
+            static_out.append(P[r[1]] if r is not None and r[0] is not None else np.zeros((0, 3)))
+    for k in range(len(v)):                                            # holes: previous velocity
+        if not np.isfinite(v[k]).all():
+            v[k] = v[k - 1] if k else 0.0
+    return v
+
+
 def attitude(imu, t_scan, kind: str) -> np.ndarray:
     ti = imu["imu_t"]
     if kind == "ahrs":
@@ -151,6 +179,7 @@ def main() -> None:
     ap.add_argument("--repo", type=Path, default=Path("."))
     ap.add_argument("--seq", nargs="+", required=True)
     ap.add_argument("--attitude", choices=("ahrs", "gyro", "gyrobias"), default="ahrs")
+    ap.add_argument("--velocity", choices=("free", "prior"), default=None, help="Doppler ego-velocity: free 3-D fit, or with the ground-robot prior (ego_velocities_prior); default: prior for --attitude gyrobias, free otherwise (the Phase 2 / 6.5 results)")
     ap.add_argument("--out", type=Path, default=Path("outputs/phase65"))
     a = ap.parse_args()
     a.out.mkdir(parents=True, exist_ok=True)
@@ -159,14 +188,14 @@ def main() -> None:
         imu = np.load(a.repo / f"data/super4dr_bag/{s}/lidar_imu.npz")
         t = radar["stamp"]
         static = [] if a.attitude == "gyrobias" else None
-        v = ego_velocities(radar, static)
+        v = (ego_velocities_prior if (a.velocity or ("prior" if a.attitude == "gyrobias" else "free")) == "prior" else ego_velocities)(radar, static)
         extra = {}
         if a.attitude == "gyrobias":
             R_ahrs = attitude(imu, t, "ahrs")
             b, curve = estimate_gyro_bias(imu, t, v, static, R_ahrs)
             tilt = _rz(-np.arctan2(R_ahrs[:, 1, 0], R_ahrs[:, 0, 0])) @ R_ahrs
             R = _rz(np.arctan2(R_ahrs[0, 1, 0], R_ahrs[0, 0, 0]) + gyro_heading(imu, t, R_ahrs, np.radians(b))) @ tilt
-            extra = {"gyro_z_bias_deg_s": round(b, 4)}
+            extra = {"gyro_z_bias_deg_s": round(b, 4), "velocity": a.velocity or "prior"}
         else:
             R = attitude(imu, t, a.attitude)
         p = integrate(R, v, t)

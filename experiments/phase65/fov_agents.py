@@ -37,8 +37,16 @@ def sector_masks(az_deg: np.ndarray, fov_a, fov_b, rng) -> tuple[np.ndarray, np.
     return ina & ~(both & ~to_a), inb & ~(both & to_a)
 
 
-def agent_velocity(radar, mask):
+def agent_velocity(radar, mask, velocity: str = "prior"):
+    """the agent's own Doppler ego-velocity from its sector alone (frames with fewer than 8 points of the sector are holes); velocity = "prior": the ground-robot prior of radar_inertial_odometry.ego_velocities_prior"""
     xyz, vel, off = radar["xyz"], radar["velocity"], radar["offsets"]
+    if velocity == "prior":
+        pts, vs, offs = [], [], [0]
+        for f in range(len(off) - 1):
+            s = slice(off[f], off[f + 1])
+            m = mask[s] if mask[s].sum() >= 8 else np.zeros(off[f + 1] - off[f], bool)
+            pts.append(xyz[s][m]); vs.append(vel[s][m]); offs.append(offs[-1] + int(m.sum()))
+        return rio.ego_velocities_prior({"xyz": np.concatenate(pts), "velocity": np.concatenate(vs), "offsets": np.array(offs)})
     v = np.full((len(off) - 1, 3), np.nan)
     for f in range(len(off) - 1):
         s = slice(off[f], off[f + 1])
@@ -61,6 +69,7 @@ def main() -> None:
     ap.add_argument("--seq", required=True)
     ap.add_argument("--fov-a", type=float, nargs=2, default=(-90.0, 20.0))
     ap.add_argument("--fov-b", type=float, nargs=2, default=(-20.0, 90.0))
+    ap.add_argument("--velocity", choices=("free", "prior"), default="prior", help="Doppler ego-velocity estimator of each agent (default: the ground-robot prior)")
     ap.add_argument("--b-offset", type=float, nargs=3, default=(1.3, 40.0, -25.0), help="rotation (rad) and translation (m) that move agent B's odometry frame: its frame is NOT the identity")
     a = ap.parse_args()
     a.out.mkdir(parents=True, exist_ok=True)
@@ -86,7 +95,7 @@ def main() -> None:
         cnt[np.diff(off) == 0] = 0
         offs = np.concatenate([[0], np.cumsum(cnt)])
         static = [pts[offs[f] : offs[f + 1], :3].astype(float) for f in range(len(t))]
-        v = agent_velocity(radar, raw_masks[name])
+        v = agent_velocity(radar, raw_masks[name], a.velocity)
         b, _ = rio.estimate_gyro_bias(imu, t, v, static, R_ahrs)
         tilt = rio._rz(-np.arctan2(R_ahrs[:, 1, 0], R_ahrs[:, 0, 0])) @ R_ahrs
         R = rio._rz(rio.gyro_heading(imu, t, R_ahrs, np.radians(b))) @ tilt

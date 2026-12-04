@@ -114,7 +114,7 @@ def place_by_votes(P0, hyps, tol_m: float = 10.0, tol_deg: float = 8.0):
     return P, int(best_key[0]), [ed[i] for i in pick]
 
 
-def fuse_pair(cache: Path, a: str, b: str, M: int = 128, accept: str = "phase6", min_support: int = MIN_SUPPORT, top_m: int = 5, local_field: bool = True):
+def fuse_pair(cache: Path, a: str, b: str, M: int = 128, accept: str = "phase6", min_support: int = MIN_SUPPORT, top_m: int = 5, local_field: bool = True, vote_tol=(10.0, 8.0)):
     """The Phase 6 steps of superdr_pair_eval.main, returning the poses: -> (SA, SB, Pb (placement), Pf (fused) or None, info).
     accept = "phase6": a query is accepted when contrast >= 3 AND >= 4 of its 5 best candidates agree (the Phase 6 rule);
     accept = "consensus": contrast >= 3 only (the agreement test needs a long overlap and rejects confident matches at the edge of a narrow one: measured 2026-12-04 on the pseudo-agent splits, 35 of 62
@@ -147,9 +147,10 @@ def fuse_pair(cache: Path, a: str, b: str, M: int = 128, accept: str = "phase6",
     P0 = [SA["pose"].copy(), SB["pose"].copy()]
     odo = [[(k, k + 1, relative(p[k], p[k + 1]), *sp.ODO) for k in range(len(p) - 1)] for p in P0]
     if accept == "multihyp":
-        Pb, n_sup, inter = place_by_votes(P0, hyps)
+        Pb, n_sup, inter = place_by_votes(P0, hyps, *vote_tol)
         info["placement_support_edges"] = {"1": n_sup}
         info["edges_consistent_with_placement"] = len(inter)
+        info["edge_list"] = [[int(e[0]), int(e[1]), int(e[2]), int(e[3])] for e in inter]          # (owner session, owner keyframe, other session, other keyframe): the messages the bandwidth accounting packs
         if n_sup < min_support:
             info["verdict"] = f"insufficient evidence: placement supported by {n_sup} queries (< {min_support}); not fused"
             return SA, SB, None, None, info
@@ -286,12 +287,14 @@ def main() -> None:
     ap.add_argument("--ref-night", default=None, help="sequence whose LiDAR reference scores session B (default: its name)")
     ap.add_argument("--accept", choices=("phase6", "consensus", "multihyp"), default="phase6", help="association acceptance rule, see fuse_pair")
     ap.add_argument("--min-support", type=int, default=MIN_SUPPORT, help="edges that must agree on the placement (default: the Phase 6 value; lowering it is a SENSITIVITY test, not a new default)")
+    ap.add_argument("--vote-tol-m", type=float, default=10.0, help="(multihyp) agreement tolerance of the placement vote; 30 m / 15 deg was the Phase 6 value (ablation)")
+    ap.add_argument("--vote-tol-deg", type=float, default=8.0)
     ap.add_argument("--world-field", action="store_true", help="the Phase 6 drift field (a heading correction rotates a session about the WORLD ORIGIN); default: the local field, about each keyframe (core/consensus/drift_field.py apply_field local=True)")
     ap.add_argument("--same-world", action="store_true", help="the two sessions are cut from ONE recording (pseudo-agents): same reference world, no night -> day registration")
     a = ap.parse_args()
     repo = a.repo.resolve()
     refd, refn = a.ref_day or a.day, a.ref_night or a.night
-    SA, SB, Pb, Pf, info = fuse_pair(a.cache, a.day, a.night, accept=a.accept, min_support=a.min_support, local_field=not a.world_field)
+    SA, SB, Pb, Pf, info = fuse_pair(a.cache, a.day, a.night, accept=a.accept, min_support=a.min_support, local_field=not a.world_field, vote_tol=(a.vote_tol_m, a.vote_tol_deg))
     print(json.dumps(info), flush=True)
     if a.same_world:
         to_day, reg = None, {"same_world": True}
