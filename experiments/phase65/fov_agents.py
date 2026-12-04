@@ -70,6 +70,7 @@ def main() -> None:
     ap.add_argument("--fov-a", type=float, nargs=2, default=(-90.0, 20.0))
     ap.add_argument("--fov-b", type=float, nargs=2, default=(-20.0, 90.0))
     ap.add_argument("--velocity", choices=("free", "prior"), default="prior", help="Doppler ego-velocity estimator of each agent (default: the ground-robot prior)")
+    ap.add_argument("--mount-tilt", choices=("none", "pitch"), default="pitch", help="radar mounting pitch relative to the IMU, estimated by each agent (radar_inertial_odometry.estimate_mount_pitch)")
     ap.add_argument("--b-offset", type=float, nargs=3, default=(1.3, 40.0, -25.0), help="rotation (rad) and translation (m) that move agent B's odometry frame: its frame is NOT the identity")
     a = ap.parse_args()
     a.out.mkdir(parents=True, exist_ok=True)
@@ -99,6 +100,8 @@ def main() -> None:
         b, _ = rio.estimate_gyro_bias(imu, t, v, static, R_ahrs)
         tilt = rio._rz(-np.arctan2(R_ahrs[:, 1, 0], R_ahrs[:, 0, 0])) @ R_ahrs
         R = rio._rz(rio.gyro_heading(imu, t, R_ahrs, np.radians(b))) @ tilt
+        pitch = rio.estimate_mount_pitch(R, v) if a.mount_tilt == "pitch" else 0.0       # this agent's own estimate of the radar mounting pitch (radar + IMU only)
+        R = rio.apply_mount_pitch(R, pitch)
         p = rio.integrate(R, v, t)
         if name == "B":                                           # arbitrary rigid motion of B's frame
             phi, tx, ty = a.b_offset
@@ -107,7 +110,7 @@ def main() -> None:
             p = p @ Rz.T + np.array([tx, ty, 0.0])
         np.savez(a.out / f"superdr_{a.seq}_{name}_ro.npz", pts=pts, offsets=offs, R=R, p=p, t=t, v=v)
         info[name] = {"points_kept": int(len(pts)), "share_of_static_points": round(len(pts) / len(c["pts"]), 3), "gyro_z_bias_deg_s": round(b, 4), "path_m": round(float(np.linalg.norm(np.diff(p[:, :2], axis=0), axis=1).sum()), 1),
-                      "speed_median_mps": round(float(np.median(np.linalg.norm(v, axis=1))), 2)}
+                      "speed_median_mps": round(float(np.median(np.linalg.norm(v, axis=1))), 2), "mount_pitch_deg": round(float(np.degrees(pitch)), 2)}
     print(json.dumps(info))
 
 

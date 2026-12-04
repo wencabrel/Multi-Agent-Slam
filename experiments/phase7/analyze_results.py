@@ -71,7 +71,7 @@ def table_odometry() -> list[dict]:
     rows = []
     for seq in ("canteen", "canteen_night", "library", "library_night"):
         row = {"sequence": seq}
-        for att, fname in (("IMU heading, free velocity", "ahrs_free"), ("IMU heading + velocity prior", "ahrs"), ("heading fix, free velocity", "gyrobias_free"), ("heading fix + velocity prior", "gyrobias")):
+        for att, fname in (("IMU heading, free velocity", "ahrs_free"), ("IMU heading + velocity prior", "ahrs"), ("heading fix, free velocity", "gyrobias_free"), ("heading fix + velocity prior", "gyrobias_vel"), ("heading fix + velocity prior + mount pitch", "gyrobias")):
             f = REPO / f"outputs/phase65/rio_{seq}_{fname}.npz"
             if not f.exists():
                 row[f"{att} horizontal ATE m"] = row[f"{att} 3-D ATE m"] = NA
@@ -154,14 +154,15 @@ def table_baselines(variant: str = "vote, local field") -> list[dict]:
     return rows
 
 
-ABLATION_DIRS = {                                   # every row except "- velocity prior" was run with the velocity prior in the odometry (outputs/phase7/ablation2, outputs/phase7/velprior)
-    "full pipeline": lambda pair: f"outputs/phase7/velprior/{TAGS[pair]}",
-    "- fusion step (rigid placement only)": lambda pair: f"outputs/phase7/velprior/{TAGS[pair]}",
-    "- velocity prior (free 3-D Doppler velocity)": lambda pair: PAIRS[pair]["dirs"]["vote, local field"],
+ABLATION_DIRS = {                                   # the final pipeline = velocity prior + mounting pitch + vote association + local drift field (outputs/phase7/final); each row removes ONE thing
+    "full pipeline": lambda pair: f"outputs/phase7/final/{TAGS[pair]}",
+    "- fusion step (rigid placement only)": lambda pair: f"outputs/phase7/final/{TAGS[pair]}",
+    "- mounting pitch": lambda pair: f"outputs/phase7/velprior/{TAGS[pair]}",
+    "- velocity prior (and mounting pitch)": lambda pair: PAIRS[pair]["dirs"]["vote, local field"],
     "- local field (Phase 6 world field)": lambda pair: f"outputs/phase7/ablation2/world_{TAGS[pair]}",
     "- tight vote tolerance (30 m / 15 deg)": lambda pair: f"outputs/phase7/ablation2/tol30_{TAGS[pair]}",
     "- vote association (Phase 6 acceptance rule)": lambda pair: f"outputs/phase7/ablation2/no_vote_{TAGS[pair]}",
-    "- heading fix (IMU heading, day/night pairs)": lambda pair: f"outputs/phase7/ablation2/ahrs_{TAGS[pair]}",
+    "- heading fix (IMU heading, velocity prior, no pitch; day/night pairs)": lambda pair: f"outputs/phase7/ablation2/ahrs_{TAGS[pair]}",
 }
 TAGS = {"library day/night": "library_dn", "canteen day/night": "canteen_dn", "FOV library": "fov_library", "FOV canteen": "fov_canteen"}
 

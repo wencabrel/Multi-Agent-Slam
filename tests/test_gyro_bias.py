@@ -87,3 +87,19 @@ def test_ground_robot_prior_fixes_the_unobservable_vertical_velocity_and_lets_go
     s1, s2 = [], []
     rio.ego_velocities(fr, s1); rio.ego_velocities_prior(fr, s2)
     assert len(s1[0]) == len(s2[0])
+
+
+def test_the_mounting_pitch_is_recovered_from_radar_and_imu_alone_and_removes_the_vertical_leak():
+    imu, t, v_body, static, R = _drive(0.0)                                          # a drive on level ground: body velocity has no vertical part
+    zero = rio.estimate_mount_pitch(R, v_body)
+    assert abs(np.degrees(zero)) < 0.05                                              # nothing mounted at an angle: nothing found
+    for p_deg in (3.0, -2.0):
+        p = np.radians(p_deg)
+        Ry = np.array([[np.cos(p), 0.0, np.sin(p)], [0.0, 1.0, 0.0], [-np.sin(p), 0.0, np.cos(p)]])
+        v_radar = v_body @ Ry                                                        # the radar's axes are pitched by p: what it measures in its own frame
+        leak = np.einsum("nij,nj->ni", R, v_radar)[:, 2]
+        assert abs(leak.mean()) > 0.04                                               # without the calibration the height drifts: 1.5 m/s * sin(3 deg) = 0.08 m/s
+        est = rio.estimate_mount_pitch(R, v_radar)
+        assert abs(np.degrees(est) - p_deg) < 0.2, (p_deg, np.degrees(est))
+        fixed = np.einsum("nij,nj->ni", rio.apply_mount_pitch(R, est), v_radar)[:, 2]
+        assert abs(fixed.mean()) < 0.005 and np.abs(fixed).max() < 0.02              # the vertical leak is gone

@@ -82,6 +82,26 @@ def ego_velocities_prior(radar, static_out: list | None = None, sigma_lat: float
     return v
 
 
+def estimate_mount_pitch(R, v, min_speed: float = 0.5) -> float:
+    """pitch (rad) of the radar's forward axis relative to the gravity-aligned IMU frame, from radar + IMU only: a ground robot on level ground has ~zero MEAN world vertical velocity, a pitch error of the radar mount
+    leaks forward speed into it (v sin(pitch)).  Small angle, one parameter: world-z velocity with a body pitch delta = a.v + delta (v x a)_y, a = third row of R (world z in the body frame); least squares.
+    Measured 2026-12-04 (four Super4DR sequences): +3.5 / +3.3 / +1.9 / +4.0 deg; without it the integrated height drifts by 13-34 m (reference height range 4-11 m on the flat campus), with it 1-5 m: 3-D ATE
+    canteen 7.73 -> 1.10 m, library 6.43 -> 3.57 m.  The roll is NOT estimated: it is hardly observable from forward motion (estimates -5 / +12 / +4 / +2 deg) and does not change the height drift.
+    Assumption: level ground on average (a long net climb would be read as mounting pitch)."""
+    ok = np.isfinite(v).all(1) & (np.linalg.norm(v[:, :2], axis=1) > min_speed)
+    a = R[ok, 2, :]
+    vv = v[ok]
+    m = np.cross(vv, a)[:, 1]
+    y = (a * vv).sum(1)
+    return float(-(m @ y) / (m @ m))
+
+
+def apply_mount_pitch(R, pitch: float) -> np.ndarray:
+    """attitudes with the radar mount pitch removed: R @ Ry(pitch) (the body rotation acts first)"""
+    c, s = np.cos(pitch), np.sin(pitch)
+    return R @ np.array([[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]])
+
+
 def attitude(imu, t_scan, kind: str) -> np.ndarray:
     ti = imu["imu_t"]
     if kind == "ahrs":
@@ -179,6 +199,7 @@ def main() -> None:
     ap.add_argument("--repo", type=Path, default=Path("."))
     ap.add_argument("--seq", nargs="+", required=True)
     ap.add_argument("--attitude", choices=("ahrs", "gyro", "gyrobias"), default="ahrs")
+    ap.add_argument("--mount-tilt", choices=("none", "pitch"), default=None, help="radar mounting pitch relative to the IMU, estimated from radar + IMU (estimate_mount_pitch); default: pitch for --attitude gyrobias, none otherwise")
     ap.add_argument("--velocity", choices=("free", "prior"), default=None, help="Doppler ego-velocity: free 3-D fit, or with the ground-robot prior (ego_velocities_prior); default: prior for --attitude gyrobias, free otherwise (the Phase 2 / 6.5 results)")
     ap.add_argument("--out", type=Path, default=Path("outputs/phase65"))
     a = ap.parse_args()
@@ -196,6 +217,10 @@ def main() -> None:
             tilt = _rz(-np.arctan2(R_ahrs[:, 1, 0], R_ahrs[:, 0, 0])) @ R_ahrs
             R = _rz(np.arctan2(R_ahrs[0, 1, 0], R_ahrs[0, 0, 0]) + gyro_heading(imu, t, R_ahrs, np.radians(b))) @ tilt
             extra = {"gyro_z_bias_deg_s": round(b, 4), "velocity": a.velocity or "prior"}
+            if (a.mount_tilt or "pitch") == "pitch":
+                pitch = estimate_mount_pitch(R, v)
+                R = apply_mount_pitch(R, pitch)
+                extra["mount_pitch_deg"] = round(float(np.degrees(pitch)), 2)
         else:
             R = attitude(imu, t, a.attitude)
         p = integrate(R, v, t)
