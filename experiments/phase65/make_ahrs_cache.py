@@ -20,11 +20,12 @@ def main() -> None:
     ap.add_argument("--src", type=Path, required=True)
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--seq", nargs="+", required=True)
+    ap.add_argument("--attitude", default="ahrs", help="which radar_inertial_odometry.py output to take the poses from: ahrs | gyro | gyrobias")
     a = ap.parse_args()
     a.out.mkdir(parents=True, exist_ok=True)
     for s in a.seq:
         c = dict(np.load(a.src / f"superdr_{s}_ro.npz"))
-        r = np.load(a.repo / f"outputs/phase65/rio_{s}_ahrs.npz")
+        r = np.load(a.repo / f"outputs/phase65/rio_{s}_{a.attitude}.npz")
         if len(c["t"]) != len(r["t"]) or np.abs(c["t"] - r["t"]).max() > 1e-6:
             raise RuntimeError(f"{s}: timestamps differ")
         c["R"], c["p"] = r["T"][:, :3, :3].copy(), r["T"][:, :3, 3].copy()

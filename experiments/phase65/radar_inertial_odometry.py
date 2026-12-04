@@ -4,6 +4,10 @@
   * attitude: the IMU's own gravity-aligned orientation R_wi(t) (AHRS) composed with the IMU -> radar rotation R_ic = Rz(-90 deg) (fitted on four sequences, experiments/phase65/calibrate_imu.py: yaw -87.5 ..
     -94.3 deg, tilt < 1.5 deg except one fit);  --attitude gyro integrates the raw gyro instead (Phase 2 vehicle logic);
   * position: trapezoidal integration of the world-frame velocity.
+  * --attitude gyrobias (the heading fix): measured on the four sequences (2026-12-04), the AHRS heading wanders by 5.4 deg rms (-16 .. +11 deg) from the true heading while the raw gyro z has a nearly constant
+    bias of 0.09-0.12 deg/s (heading error 0.6-1.3 deg rms once it is removed); the platform never stops, so the bias cannot be read at rest.  It is estimated from the radar's own map: the heading is the integrated
+    gyro (vertical component through the AHRS tilt) minus a bias b, and b minimises the number of occupied 0.5 m ground cells of the accumulated static radar points (a wrong heading smears every wall seen for
+    many seconds).  Tilt stays the AHRS tilt.  No LiDAR is read.
 
 usage: PYTHONPATH=. python experiments/phase65/radar_inertial_odometry.py --repo . --seq canteen canteen_night library library_night [--attitude ahrs|gyro]
 """
@@ -30,7 +34,11 @@ _e.loader.exec_module(traj_eval)
 R_IC = Rot.from_euler("z", -90.0, degrees=True).as_matrix()          # IMU -> radar (canonical), see calibrate_imu.py
 
 
-def ego_velocities(radar) -> np.ndarray:
+BAND = (-0.4, 3.0)        # sensor-relative height band of the static points used by the heading cost (same band as the Phase 6.5 scoring)
+
+
+def ego_velocities(radar, static_out: list | None = None) -> np.ndarray:
+    """per-frame ego velocity; if `static_out` is a list, the Doppler-inlier (static) points of every frame are appended to it (empty array where the fit failed)"""
     xyz, vel, off = radar["xyz"], radar["velocity"], radar["offsets"]
     v = np.full((len(off) - 1, 3), np.nan)
     for f in range(len(off) - 1):
@@ -38,6 +46,8 @@ def ego_velocities(radar) -> np.ndarray:
         r = p5odo.scan_lsq(xyz[s].astype(float), vel[s].astype(float))
         if r is not None and r[0] is not None:
             v[f] = r[0]
+        if static_out is not None:
+            static_out.append(xyz[s][r[1]].astype(float) if r is not None and r[0] is not None else np.zeros((0, 3)))
     for k in range(len(v)):                                            # holes: previous velocity
         if not np.isfinite(v[k]).all():
             v[k] = v[k - 1] if k else 0.0
@@ -59,6 +69,56 @@ def attitude(imu, t_scan, kind: str) -> np.ndarray:
         Rs[k] = R
     idx = np.clip(np.searchsorted(ti, t_scan), 0, len(ti) - 1)
     return Rs[idx] @ R_IC
+
+
+def _rz(a: np.ndarray) -> np.ndarray:
+    c, s = np.cos(a), np.sin(a)
+    Z = np.zeros((len(a), 3, 3))
+    Z[:, 0, 0], Z[:, 0, 1], Z[:, 1, 0], Z[:, 1, 1], Z[:, 2, 2] = c, -s, s, c, 1.0
+    return Z
+
+
+def gyro_heading(imu, t_scan, R_ahrs, bias_rad_s: float) -> np.ndarray:
+    """heading (rad, 0 at the first scan) = integral of the vertical component of the gyro minus the bias; the vertical component is taken through the AHRS attitude"""
+    ti = imu["imu_t"]
+    g = np.stack([np.interp(t_scan, ti, imu["imu_gyro"][:, k]) for k in range(3)], 1) @ R_IC
+    gz = np.einsum("nij,nj->ni", R_ahrs, g)[:, 2] - bias_rad_s
+    return np.concatenate([[0.0], np.cumsum(0.5 * (gz[1:] + gz[:-1]) * np.diff(t_scan))])
+
+
+def map_cells(static, R, v, t, vox: float = 0.5, per_frame: int = 40, seed: int = 0) -> int:
+    """number of occupied ground cells of the accumulated static points placed with attitude R (smaller = sharper map)"""
+    p = integrate(R, v, t)
+    rng = np.random.default_rng(seed)
+    out = []
+    for f, Q in enumerate(static):
+        Q = Q[(Q[:, 2] >= BAND[0]) & (Q[:, 2] <= BAND[1])]
+        if len(Q) > per_frame:
+            Q = Q[rng.choice(len(Q), per_frame, replace=False)]
+        out.append(Q @ R[f].T + p[f])
+    W = np.concatenate(out)[:, :2]
+    return len(np.unique(np.floor(W / vox).astype(np.int64), axis=0))
+
+
+def estimate_gyro_bias(imu, t, v, static, R_ahrs, search_deg_s=(-0.5, 0.5)):
+    """-> bias (deg/s), cost curve [(b, cells)].  Coarse grid, then a fine grid around the minimum, then a parabola through the minimum's neighbours."""
+    tilt = _rz(-np.arctan2(R_ahrs[:, 1, 0], R_ahrs[:, 0, 0])) @ R_ahrs
+    yaw0 = np.arctan2(R_ahrs[0, 1, 0], R_ahrs[0, 0, 0])
+
+    def cost(b_deg):
+        return map_cells(static, _rz(yaw0 + gyro_heading(imu, t, R_ahrs, np.radians(b_deg))) @ tilt, v, t)
+
+    curve = [(float(b), cost(b)) for b in np.arange(search_deg_s[0], search_deg_s[1] + 1e-9, 0.05)]
+    b0 = min(curve, key=lambda r: r[1])[0]
+    curve += [(float(b), cost(b)) for b in np.arange(b0 - 0.05, b0 + 0.05 + 1e-9, 0.01) if abs(b - b0) > 1e-9]
+    curve.sort()
+    fine = [r for r in curve if abs(r[0] - b0) <= 0.05 + 1e-9]
+    bs, cs = np.array([r[0] for r in fine]), np.array([r[1] for r in fine], float)
+    k = int(np.argmin(cs))
+    lo, hi = max(0, k - 2), min(len(bs), k + 3)
+    a2, a1, _ = np.polyfit(bs[lo:hi], cs[lo:hi], 2)
+    b_hat = float(-a1 / (2 * a2)) if a2 > 0 else float(bs[k])
+    return float(np.clip(b_hat, bs[lo], bs[hi - 1])), curve
 
 
 def integrate(R, v, t) -> np.ndarray:
@@ -90,7 +150,7 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--repo", type=Path, default=Path("."))
     ap.add_argument("--seq", nargs="+", required=True)
-    ap.add_argument("--attitude", choices=("ahrs", "gyro"), default="ahrs")
+    ap.add_argument("--attitude", choices=("ahrs", "gyro", "gyrobias"), default="ahrs")
     ap.add_argument("--out", type=Path, default=Path("outputs/phase65"))
     a = ap.parse_args()
     a.out.mkdir(parents=True, exist_ok=True)
@@ -98,14 +158,23 @@ def main() -> None:
         radar = np.load(a.repo / f"data/super4dr_bag/{s}/radar.npz")
         imu = np.load(a.repo / f"data/super4dr_bag/{s}/lidar_imu.npz")
         t = radar["stamp"]
-        v = ego_velocities(radar)
-        R = attitude(imu, t, a.attitude)
+        static = [] if a.attitude == "gyrobias" else None
+        v = ego_velocities(radar, static)
+        extra = {}
+        if a.attitude == "gyrobias":
+            R_ahrs = attitude(imu, t, "ahrs")
+            b, curve = estimate_gyro_bias(imu, t, v, static, R_ahrs)
+            tilt = _rz(-np.arctan2(R_ahrs[:, 1, 0], R_ahrs[:, 0, 0])) @ R_ahrs
+            R = _rz(np.arctan2(R_ahrs[0, 1, 0], R_ahrs[0, 0, 0]) + gyro_heading(imu, t, R_ahrs, np.radians(b))) @ tilt
+            extra = {"gyro_z_bias_deg_s": round(b, 4)}
+        else:
+            R = attitude(imu, t, a.attitude)
         p = integrate(R, v, t)
         T = np.tile(np.eye(4), (len(t), 1, 1))
         T[:, :3, :3], T[:, :3, 3] = R, p
         np.savez(a.out / f"rio_{s}_{a.attitude}.npz", t=t, T=T, v=v)
         m = traj_eval.evaluate(T, reference_at(a.repo, s, t))
-        print(json.dumps({"seq": s, "attitude": a.attitude, "frames": m["frames"], "path_m": m["path_m"], "ate_m": m["ate_m"], "rpe100_m": m["rpe_m"], "rpe100_deg": m["rpe_deg"]}), flush=True)
+        print(json.dumps({"seq": s, "attitude": a.attitude, "frames": m["frames"], "path_m": m["path_m"], "ate_m": m["ate_m"], "rpe100_m": m["rpe_m"], "rpe100_deg": m["rpe_deg"], **extra}), flush=True)
 
 
 if __name__ == "__main__":
