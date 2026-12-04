@@ -14,19 +14,20 @@ from core.consensus.riemannian_admm import _scaled
 from core.consensus.trajectory_pgo import relative
 
 
-def optimise_fields(poses, odo, inter, spacing, fixed_session=0, max_nfev=200, return_info=False, schedule=(10.0, 3.0, 1.0), gnc_c2=16.0, field_prior=(10.0, 0.01745), return_weights=False, placement_prior=(30.0, 0.2618), drift_prior=None, absolute=None):
+def optimise_fields(poses, odo, inter, spacing, fixed_session=0, max_nfev=200, return_info=False, schedule=(10.0, 3.0, 1.0), gnc_c2=16.0, field_prior=(10.0, 0.01745), return_weights=False, placement_prior=(30.0, 0.2618), drift_prior=None, absolute=None, local_field=False):
     """poses: list of [n_s, 3] (common frame); odo: per-session [(i, j, z, st, sr)]; inter: [Edge].  -> list of corrected poses [n_s, 3].
 
     drift_prior=(sigma_xy, sigma_rot): zero-mean Gaussian prior on EVERY knot of EVERY session, no anchor session: the drift that all sessions share (unobservable to the relative edges) is split
     between the sessions instead of being assigned to the anchor session.
     absolute=(fixes, sigma): sparse absolute position fixes [(session, keyframe, xy in an external frame)], noise sigma (m).  The external frame is unrelated to the odometry frame (no calibration),
-    so a global SE(2) T (x, y, theta) is estimated jointly (initialised by Kabsch on the fixes)."""
+    so a global SE(2) T (x, y, theta) is estimated jointly (initialised by Kabsch on the fixes).
+    local_field: the drift field corrects each keyframe about itself instead of about the world origin (drift_field.apply_field, local=True)."""
     S = len(poses)
     ks = [knot_index(len(p), spacing) for p in poses]
     off = np.cumsum([0] + [len(k) for k in ks])
 
     def poses_of(x):
-        return [apply_field(poses[s], ks[s], x[3 * off[s] : 3 * off[s + 1]].reshape(-1, 3)) for s in range(S)]
+        return [apply_field(poses[s], ks[s], x[3 * off[s] : 3 * off[s + 1]].reshape(-1, 3), local=local_field) for s in range(S)]
 
     n_pp = (S - 1) if (placement_prior and drift_prior is None) else 0
     n_dp = int(off[-1]) if drift_prior else 0

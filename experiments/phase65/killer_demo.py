@@ -56,14 +56,74 @@ def consistent_edges(P, inter, tol_m: float = 30.0, tol_deg: float = 15.0):
     return keep
 
 
-def fuse_pair(cache: Path, a: str, b: str, M: int = 128, accept: str = "phase6", min_support: int = MIN_SUPPORT):
+def candidates_topm(WA, WB, D, LB, k_cand: int, m: int):
+    """the m best VERIFIED candidates of every query (not only the best one): -> [(q, k, z = (x, y, theta) of the refined transform, score)].  Verification is the BEV correlation of the pipeline over the k_cand shortlist."""
+    out = []
+    for q in range(len(D)):
+        wa = WA[q]
+        res = []
+        for k in np.argsort(D[q])[:k_cand]:
+            s, T = pc.verify_bev(wa, WB[k])
+            res.append((float(s), int(k), T))
+        res.sort(key=lambda r: -r[0])
+        for s, k, T in res[:m]:
+            T2 = pc.refine_transform(wa, WB[k], T)
+            out.append((q, k, np.array([T2[0, 2], T2[1, 2], np.arctan2(T2[1, 0], T2[0, 0])]), s))
+    return out
+
+
+def place_by_votes(P0, hyps, tol_m: float = 10.0, tol_deg: float = 8.0):
+    """place session 1 in session 0's frame from MANY candidate matches per query: every hypothesis (owner, node_o, other, node_t, z, score) proposes a rigid offset; the offset that the most DISTINCT QUERIES
+    agree with (the same tolerances as place_sessions) wins (ties: the larger sum of the best scores).  -> (placed poses, number of supporting queries, the supporting edges: the best-scoring agreeing candidate of each supporting query)"""
+    cur, tgt, qid, sc, ed, qmap = [], [], [], [], [], {}
+    for e in hyps:
+        if e[0] == 1 and e[2] == 0:
+            cur.append(P0[1][e[1]]); tgt.append(compose(P0[0][e[3]], inverse(e[4])))
+        elif e[2] == 1 and e[0] == 0:
+            cur.append(P0[1][e[3]]); tgt.append(compose(P0[0][e[1]], e[4]))
+        else:
+            continue
+        qid.append(qmap.setdefault((e[2], e[3]), len(qmap))); sc.append(e[5]); ed.append(e[:5])
+    if not cur:
+        return [p.copy() for p in P0], 0, []
+    cur, tgt, qid, sc = np.array(cur), np.array(tgt), np.array(qid), np.array(sc)
+    dth = (tgt[:, 2] - cur[:, 2] + np.pi) % (2 * np.pi) - np.pi
+    c, sn = np.cos(dth), np.sin(dth)
+    t = tgt[:, :2] - np.stack([c * cur[:, 0] - sn * cur[:, 1], sn * cur[:, 0] + c * cur[:, 1]], 1)
+    best, best_key, best_ok = 0, (-1, -1.0), None
+    for i in range(len(cur)):
+        mx = c[i] * cur[:, 0] - sn[i] * cur[:, 1] + t[i, 0]
+        my = sn[i] * cur[:, 0] + c[i] * cur[:, 1] + t[i, 1]
+        ok = (np.hypot(mx - tgt[:, 0], my - tgt[:, 1]) < tol_m) & (np.abs((cur[:, 2] + dth[i] - tgt[:, 2] + np.pi) % (2 * np.pi) - np.pi) < np.radians(tol_deg))
+        nq = len(np.unique(qid[ok]))
+        top = np.array([sc[ok & (qid == u)].max() for u in np.unique(qid[ok])]).sum()
+        if (nq, top) > best_key:
+            best, best_key, best_ok = i, (nq, top), ok
+    pick = []
+    for u in np.unique(qid[best_ok]):
+        idx = np.nonzero(best_ok & (qid == u))[0]
+        pick.append(idx[np.argmax(sc[idx])])
+    pick = np.array(pick)
+    dth_f = float(np.angle(np.exp(1j * dth[pick]).mean()))                      # least-squares refit over the supporting candidates (one per query)
+    cf, sf = np.cos(dth_f), np.sin(dth_f)
+    t_f = (tgt[pick, :2] - np.stack([cf * cur[pick, 0] - sf * cur[pick, 1], sf * cur[pick, 0] + cf * cur[pick, 1]], 1)).mean(0)
+    P = [p.copy() for p in P0]
+    R_ = np.array([[cf, -sf], [sf, cf]])
+    P[1][:, :2] = P[1][:, :2] @ R_.T + t_f
+    P[1][:, 2] = (P[1][:, 2] + dth_f + np.pi) % (2 * np.pi) - np.pi
+    return P, int(best_key[0]), [ed[i] for i in pick]
+
+
+def fuse_pair(cache: Path, a: str, b: str, M: int = 128, accept: str = "phase6", min_support: int = MIN_SUPPORT, top_m: int = 5, local_field: bool = True):
     """The Phase 6 steps of superdr_pair_eval.main, returning the poses: -> (SA, SB, Pb (placement), Pf (fused) or None, info).
     accept = "phase6": a query is accepted when contrast >= 3 AND >= 4 of its 5 best candidates agree (the Phase 6 rule);
     accept = "consensus": contrast >= 3 only (the agreement test needs a long overlap and rejects confident matches at the edge of a narrow one: measured 2026-12-04 on the pseudo-agent splits, 35 of 62
-    correct matches kept, 10 wrong kept); the placement consensus (>= MIN_SUPPORT edges agreeing on one offset) decides, and only the edges consistent with it go to the drift-field fusion."""
+    correct matches kept, 10 wrong kept); the placement consensus (>= MIN_SUPPORT edges agreeing on one offset) decides, and only the edges consistent with it go to the drift-field fusion;
+    accept = "multihyp": the top `top_m` VERIFIED candidates of every query vote for the session offset and the offset with the most distinct supporting queries wins (see place_by_votes).  Measured on library day / night
+    (the night run goes the opposite way): a correct pose is in the shortlist of 18 of 18 night queries but the best-scoring candidate is correct for 8, and correct and wrong winners have the same score (0.44 / 0.43)."""
     SA, SB = sp.session(cache, a), sp.session(cache, b)
     sess = [SA, SB]
-    inter = []
+    inter, hyps = [], []
     for ia in range(2):
         for ib in range(2):
             if ia == ib:
@@ -77,11 +137,24 @@ def fuse_pair(cache: Path, a: str, b: str, M: int = 128, accept: str = "phase6",
             fb /= np.maximum(np.linalg.norm(fb, axis=1, keepdims=True), 1e-9)
             D = 1.0 - fa @ fb.T
             pc.K_CAND = min(30, D.shape[1])
+            if accept == "multihyp":
+                cands = candidates_topm(pc.windows_points(ZA, M), pc.windows_points(ZB, M), D, {"p": ZB["p"], "R": ZB["R"]}, min(60, D.shape[1]), top_m)
+                hyps += [(ib, int(k), ia, int(q), zz, s_) for q, k, zz, s_ in cands]
+                continue
             cons = pc.constraints(pc.windows_points(ZA, M), pc.windows_points(ZB, M), D, {"p": ZB["p"], "R": ZB["R"]})
             inter += [(ib, int(k), ia, int(q), zz) for q, k, zz, s, c, ag in cons if c >= 3 and (accept == "consensus" or ag >= min(4, pc.K_CAND))]
-    info = {"accepted_edges": len(inter), "accept_rule": accept}
+    info = {"accepted_edges": len(inter) if accept != "multihyp" else len(hyps), "accept_rule": accept}
     P0 = [SA["pose"].copy(), SB["pose"].copy()]
     odo = [[(k, k + 1, relative(p[k], p[k + 1]), *sp.ODO) for k in range(len(p) - 1)] for p in P0]
+    if accept == "multihyp":
+        Pb, n_sup, inter = place_by_votes(P0, hyps)
+        info["placement_support_edges"] = {"1": n_sup}
+        info["edges_consistent_with_placement"] = len(inter)
+        if n_sup < min_support:
+            info["verdict"] = f"insufficient evidence: placement supported by {n_sup} queries (< {min_support}); not fused"
+            return SA, SB, None, None, info
+        Pf = optimise_fields(Pb, odo, [Edge(e[0], e[1], e[2], e[3], e[4], *sp.INTER) for e in inter], sp.KNOT, local_field=local_field)
+        return SA, SB, Pb, Pf, info
     if len(inter) < 3:
         info["verdict"] = "fewer than 3 accepted edges: not fused"
         return SA, SB, None, None, info
@@ -93,7 +166,7 @@ def fuse_pair(cache: Path, a: str, b: str, M: int = 128, accept: str = "phase6",
     if accept == "consensus":
         inter = consistent_edges(Pb, inter)
         info["edges_consistent_with_placement"] = len(inter)
-    Pf = optimise_fields(Pb, odo, [Edge(e[0], e[1], e[2], e[3], e[4], *sp.INTER) for e in inter], sp.KNOT)
+    Pf = optimise_fields(Pb, odo, [Edge(e[0], e[1], e[2], e[3], e[4], *sp.INTER) for e in inter], sp.KNOT, local_field=local_field)
     return SA, SB, Pb, Pf, info
 
 
@@ -211,13 +284,14 @@ def main() -> None:
     ap.add_argument("--out", type=Path, default=Path("outputs/phase65"))
     ap.add_argument("--ref-day", default=None, help="sequence whose LiDAR reference scores session A (default: its name)")
     ap.add_argument("--ref-night", default=None, help="sequence whose LiDAR reference scores session B (default: its name)")
-    ap.add_argument("--accept", choices=("phase6", "consensus"), default="phase6", help="association acceptance rule, see fuse_pair")
+    ap.add_argument("--accept", choices=("phase6", "consensus", "multihyp"), default="phase6", help="association acceptance rule, see fuse_pair")
     ap.add_argument("--min-support", type=int, default=MIN_SUPPORT, help="edges that must agree on the placement (default: the Phase 6 value; lowering it is a SENSITIVITY test, not a new default)")
+    ap.add_argument("--world-field", action="store_true", help="the Phase 6 drift field (a heading correction rotates a session about the WORLD ORIGIN); default: the local field, about each keyframe (core/consensus/drift_field.py apply_field local=True)")
     ap.add_argument("--same-world", action="store_true", help="the two sessions are cut from ONE recording (pseudo-agents): same reference world, no night -> day registration")
     a = ap.parse_args()
     repo = a.repo.resolve()
     refd, refn = a.ref_day or a.day, a.ref_night or a.night
-    SA, SB, Pb, Pf, info = fuse_pair(a.cache, a.day, a.night, accept=a.accept, min_support=a.min_support)
+    SA, SB, Pb, Pf, info = fuse_pair(a.cache, a.day, a.night, accept=a.accept, min_support=a.min_support, local_field=not a.world_field)
     print(json.dumps(info), flush=True)
     if a.same_world:
         to_day, reg = None, {"same_world": True}
@@ -247,7 +321,7 @@ def main() -> None:
     dA, dB = treeA.query(ref_vox)[0], treeB.query(ref_vox)[0]
     cover_union, cover_overlap = (dA < COVER_M) | (dB < COVER_M), (dA < COVER_M) & (dB < COVER_M)
     info["reference_voxels"] = {"all": int(len(ref_vox)), "union_coverage": int(cover_union.sum()), "overlap_coverage": int(cover_overlap.sum())}
-    res = {"info": info, "ate_m": {}, "fscore": {}}
+    res = {"info": info, "ate_m": {}, "fscore": {}, "fscore_per_session": {}}
     # ATE: odometry aligned per session; placement / fused with ONE alignment for the pair
     res["ate_m"]["odometry (each session aligned to its own reference)"] = {a.day: round(ate(world["odometry"][0][1], refA[:, :2]), 2), a.night: round(ate(world["odometry"][1][1], refB[:, :2]), 2)}
     for k in sources:
@@ -268,6 +342,9 @@ def main() -> None:
         pa, pb = world[k][0][1], world[k][1][1]
         R, t = umeyama2d(np.concatenate([pa, pb]), np.concatenate([refA[:, :2], refB[:, :2]]))
         maps[f"{k}: {a.day} + {a.night}"] = voxels(apply(R, t, np.concatenate([world[k][0][0], world[k][1][0]])))
+        # each session's OWN map under the same alignment: the union F-score rewards two maps that sit slightly apart (a wider band covers more reference voxels) and penalises two that coincide, so it cannot judge
+        # a fusion; the per-session score does not depend on how the sessions overlap (measured 2026-12-04: field-of-view library union 0.638 -> 0.616 while A 0.538 -> 0.549 and B 0.506 -> 0.510)
+        res["fscore_per_session"][k] = {a.day: fscore(voxels(apply(R, t, world[k][0][0])), ref_vox, cover_union, 1.0), a.night: fscore(voxels(apply(R, t, world[k][1][0])), ref_vox, cover_union, 1.0)}
     if a.same_world:                                              # baseline: concatenation without any registration (each agent keeps its own odometry frame; one alignment, A's, applied to both)
         maps["naive concatenation (own frames, A's alignment)"] = voxels(np.concatenate([apply(Ra, ta, world["odometry"][0][0]), apply(Ra, ta, world["odometry"][1][0])]))
     maps["oracle (reference poses): both sessions"] = np.unique(np.concatenate([orA, orB]), axis=0)
