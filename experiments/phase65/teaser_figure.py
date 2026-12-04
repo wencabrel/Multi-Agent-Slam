@@ -52,7 +52,16 @@ def main() -> None:
     ap.add_argument("--day", required=True)
     ap.add_argument("--night", required=True)
     ap.add_argument("--out", type=Path, default=Path("outputs/phase65"))
+    ap.add_argument("--bag-day", default=None, help="recording that holds the images/radar of session A (default: its name); pseudo-agents are cut from one recording")
+    ap.add_argument("--bag-night", default=None)
+    ap.add_argument("--off-a", type=int, default=0, help="index of agent A's first frame in the recording (pseudo-agents)")
+    ap.add_argument("--off-b", type=int, default=0)
+    ap.add_argument("--label-a", default="DAY")
+    ap.add_argument("--label-b", default="NIGHT")
+    ap.add_argument("--headline", default=None, help="title prefix")
+    ap.add_argument("--fov-cache", type=Path, default=None, help="field-of-view agents (fov_agents.py caches): the agents share one vehicle, so the camera / thermal frame is shown once and the other two tiles show the radar points each agent keeps from that frame")
     a = ap.parse_args()
+    bag_a, bag_b = a.bag_day or a.day, a.bag_night or a.night
     repo = a.repo.resolve()
     tag = f"{a.day}__{a.night}"
     res = json.loads((a.out / f"killer_demo_{tag}.json").read_text())
@@ -63,27 +72,38 @@ def main() -> None:
     fused_key = [k for k in Z.files if k.startswith("fused")][0]
     fused = Z[fused_key]
     # a night frame inside the overlap, its day counterpart by reference position
-    rd = np.load(repo / f"data/super4dr_bag/{a.day}/radar.npz")
-    rn = np.load(repo / f"data/super4dr_bag/{a.night}/radar.npz")
+    rd = np.load(repo / f"data/super4dr_bag/{bag_a}/radar.npz")
+    rn = np.load(repo / f"data/super4dr_bag/{bag_b}/radar.npz")
     tree = cKDTree(refA[:, :2])
     d, ia = tree.query(refB[:, :2])
     cand = np.nonzero(d < 3.0)[0]
     fB = int(cand[len(cand) // 2])
     fA = int(ia[fB])
-    imgA, imgB = bag_images(repo, a.day, float(rd["bag_time"][fA])), bag_images(repo, a.night, float(rn["bag_time"][fB]))
+    imgA, imgB = bag_images(repo, bag_a, float(rd["bag_time"][fA + a.off_a])), bag_images(repo, bag_b, float(rn["bag_time"][fB + a.off_b]))
     fig = plt.figure(figsize=(19, 12))
     gs = fig.add_gridspec(2, 4, height_ratios=[1, 1.35], hspace=0.12, wspace=0.05)
-    tiles = [(f"DAY: RGB ({a.day})", imgA["rgb"]), (f"DAY: thermal", imgA["thermal"]), (f"NIGHT: RGB ({a.night}), this frame: mean brightness {imgB['rgb'].mean():.0f}/255", imgB["rgb"]), ("NIGHT: thermal", imgB["thermal"])]
+    tiles = [(f"{a.label_a}: RGB", imgA["rgb"]), (f"{a.label_a}: thermal", imgA["thermal"]), (f"{a.label_b}: RGB (mean brightness {imgB['rgb'].mean():.0f}/255)", imgB["rgb"]), (f"{a.label_b}: thermal", imgB["thermal"])]
+    if a.fov_cache is not None:
+        tiles = [(f"VEHICLE camera (shared by agents A and B), frame {fA}", imgA["rgb"]), ("VEHICLE thermal (same instant)", imgA["thermal"])]
     for k, (title, im) in enumerate(tiles):
         ax = fig.add_subplot(gs[0, k])
         ax.imshow(im[..., ::-1])
         ax.set_title(title, fontsize=11)
         ax.axis("off")
+    if a.fov_cache is not None:
+        for k, (nm, lab, col, f) in enumerate(((a.day, a.label_a, "tab:orange", fA), (a.night, a.label_b, "tab:blue", fB))):
+            z = np.load(a.fov_cache / f"superdr_{nm}_ro.npz")
+            P = z["pts"][z["offsets"][f] : z["offsets"][f + 1], :2]
+            ax = fig.add_subplot(gs[0, 2 + k])
+            ax.scatter(-P[:, 1], P[:, 0], s=3, c=col, linewidths=0)
+            ax.plot(0, 0, "k^", ms=9)
+            ax.set_xlim(-90, 90); ax.set_ylim(-5, 120); ax.set_aspect("equal"); ax.grid(alpha=0.25)
+            ax.set_title(f"{lab}: {len(P)} points kept, forward up", fontsize=9)
     near = lambda M: cKDTree(M).query(ref)[0] < 1.0
     single = near(day_alone) | near(night_alone)
     fus = near(fused)
     only_fused, only_single = fus & ~single, single & ~fus
-    panels = [("LiDAR reference (grey) + day radar alone (orange)", day_alone, "tab:orange"), ("LiDAR reference + night radar alone (blue)", night_alone, "tab:blue"), ("LiDAR reference + FUSED day + night radar (green)", fused, "tab:green")]
+    panels = [(f"LiDAR reference (grey) + {a.label_a} radar alone (orange)", day_alone, "tab:orange"), (f"LiDAR reference + {a.label_b} radar alone (blue)", night_alone, "tab:blue"), (f"LiDAR reference + FUSED {a.label_a} + {a.label_b} radar (green)", fused, "tab:green")]
     cover = Z["cover_union"]
     lim = [ref[cover, 0].min() - 10, ref[cover, 0].max() + 10, ref[cover, 1].min() - 10, ref[cover, 1].max() + 10]
     for k, (title, M, col) in enumerate(panels):
@@ -102,7 +122,8 @@ def main() -> None:
     f = res["fscore"]["union"]
     best_single = max(f[f"{a.day} alone"]["tau1.0"]["fscore"], f[f"{a.night} alone"]["tau1.0"]["fscore"])
     fused_f = f[[k for k in f if k.startswith("fused")][0]]["tau1.0"]["fscore"]
-    fig.suptitle(f"Day <-> night, same place (Super4DR {a.day}): F-score at 1 m vs LiDAR reference, union of coverage: best single session {best_single:.3f}, fused {fused_f:.3f}", fontsize=14, y=0.955)
+    head = a.headline or f"Day <-> night, same place (Super4DR {a.day})"
+    fig.suptitle(f"{head}: F-score at 1 m vs LiDAR reference, union of coverage: best single {best_single:.3f}, fused {fused_f:.3f}", fontsize=14, y=0.955)
     out = a.out / f"teaser_{tag}.png"
     fig.savefig(out, dpi=85, bbox_inches="tight")
     print("saved", out, "| night frame", fB, "day frame", fA, "| reference distance %.1f m" % d[fB])
