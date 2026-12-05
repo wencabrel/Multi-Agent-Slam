@@ -5,8 +5,8 @@ For two frames at FIXED fractions of the run (no selection): the camera photo an
    now                 heading chosen by held-out sharpness (IMU heading or a bias constant over 1-4 segments), velocity prior, mounting pitch
 over the LiDAR reference structure.  grey = LiDAR reference, green = radar point within 1 m of it, red = farther, star = the vehicle.  Each run is aligned to the reference by one rigid motion (as in the scoring).
 Bottom table: precision / recall / F at 1 m and the chance precision (the same map shifted 6 m), mean over 100 frames of the run.
-usage (torch env, repo root): PYTHONPATH=. python experiments/phase7/figure_fix_frame.py --seq building1 --cache-orig DIR --cache-committed DIR --cache-now DIR --committed-rio FILE
-(the caches are the static-point caches written by experiments/phase7/heldout_eval.py; --committed-rio is the odometry file of the pipeline as committed)
+usage (torch env, repo root): PYTHONPATH=. python experiments/phase7/heading_selection/scripts/figure_fix_frame.py --seq building1 --cache-orig DIR --cache-committed DIR --cache-now DIR --committed-rio FILE
+(the caches are the static-point caches written by experiments/phase7/heading_selection/scripts/heldout_eval.py; --committed-rio is the odometry file of the pipeline as committed)
 """
 
 from __future__ import annotations
@@ -23,7 +23,7 @@ from scipy.spatial import cKDTree
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
-REPO = Path(__file__).resolve().parents[2]
+REPO = Path(__file__).resolve().parents[4]
 _s = importlib.util.spec_from_file_location("frf", REPO / "experiments/phase7/figure_real_frame.py")
 frf = importlib.util.module_from_spec(_s)
 _s.loader.exec_module(frf)
@@ -115,7 +115,7 @@ def main() -> None:
     table = "whole run, mean over 100 frames (tau = 1 m)                    precision    recall     F      chance precision (map shifted 6 m)\n" + "\n".join(rows)
     fig.text(0.05, 0.14, table, fontsize=11, family="monospace", va="top", bbox=dict(boxstyle="round", fc="white", ec="0.5"))
     fig.suptitle(f"{'NTU4DRadLM' if seq.startswith('ntu_') else 'Super4DR'} {seq}: radar map of the +-{frf.WINDOW_S:.0f} s around the frame over the LiDAR structure.  grey = LiDAR reference, green = radar point within 1 m of it, red = farther, star = the vehicle", fontsize=13, y=0.97)
-    out = a.out or REPO / f"outputs/phase7/fix_frame_{seq}.png"
+    out = a.out or REPO / f"outputs/phase7/heading_selection/figures/fix_frame_{seq}.png"
     out.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out, dpi=65)
     print(f"{seq}: mean over 100 frames (P / R / F at 1 m, chance P)")

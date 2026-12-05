@@ -190,7 +190,7 @@ def choose_heading_cv(imu, t, v, static, R_ahrs, block_s: float = 20.0, ks=(1, 2
     The run is cut into block_s blocks that alternate between fold A and fold B; a model is fitted on the occupied-cell count of one fold's static points and scored on the other fold's points (both directions,
     never on the points it was fitted on); score = held-out cells / the IMU heading's held-out cells, averaged over the two directions.  Rule (one standard error): the simplest model whose score is within one
     standard error (half the difference of the two directions) of the best, the IMU heading if it is within that band or if no model beats it; the chosen model is refitted on all the points.
-    No reference, no threshold; fixed choices: block_s = 20 s and ks = 1..4 (not tuned).  Measured 2026-12-05 on the ten Super4DR sequences, see the commit message / outputs/phase7/heading_cv.json.
+    No reference, no threshold; fixed choices: block_s = 20 s and ks = 1..4 (not tuned).  Measured 2026-12-05 on ten Super4DR and six NTU4DRadLM sequences: experiments/phase7/heading_selection/ (scripts) and outputs/phase7/heading_selection/results/ (numbers; the per-sequence held-out scores are in fix_table.txt).
     -> (R, info)"""
     n = len(t)
     blk = ((t - t[0]) // block_s).astype(int)

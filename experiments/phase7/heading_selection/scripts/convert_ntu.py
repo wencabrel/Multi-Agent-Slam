@@ -5,7 +5,7 @@
                   imu_q: the VectorNav orientation (the analogue of the Super4DR IMU's own fused orientation, i.e. the 'IMU heading') rotated into the radar frame with calib_radar_to_imu
   outputs/phase65/ref_ntu_<traj>.npz   the ground-truth trajectory gt_odom.txt (T, t), used for scoring only
 Sanity checks printed: the VectorNav world z axis agrees with gravity in the first seconds (z up), the forward speed is on the radar x axis.
-usage: python experiments/phase7/convert_ntu.py --traj cp garden ...
+usage: python experiments/phase7/heading_selection/scripts/convert_ntu.py --traj cp garden ...
 """
 
 from __future__ import annotations
@@ -19,7 +19,7 @@ import yaml
 from scipy.spatial.transform import Rotation as Rot
 from scipy.spatial.transform import Slerp
 
-REPO = Path(__file__).resolve().parents[2]
+REPO = Path(__file__).resolve().parents[4]
 _s = importlib.util.spec_from_file_location("rio", REPO / "experiments/phase65/radar_inertial_odometry.py")
 rio = importlib.util.module_from_spec(_s)
 _s.loader.exec_module(rio)

@@ -6,7 +6,7 @@ Frames (everything is scoring-only, no LiDAR is read by the odometry):
   reference pose      R' = R_gt Rlr R_CAN,  t' = R_gt Tlr + t_gt   (R_gt, t_gt: the ground-truth pose of the Livox frame, gt_odom.txt, interpolated to the scan stamp), so that
                       world = R' X' + t'  and  ref_pose_at / rio.reference_at give the radar frame's own pose.
 The Livox CustomMsg is parsed from the raw bytes (19-byte packed points); at most POINTS_PER_SCAN random points are kept per scan.
-usage: python experiments/phase7/convert_ntu_lidar.py --traj cp loop3 garden
+usage: python experiments/phase7/heading_selection/scripts/convert_ntu_lidar.py --traj cp loop3 garden
 """
 
 from __future__ import annotations
@@ -18,7 +18,7 @@ import numpy as np
 from scipy.spatial.transform import Rotation as Rot
 from scipy.spatial.transform import Slerp
 
-REPO = Path(__file__).resolve().parents[2]
+REPO = Path(__file__).resolve().parents[4]
 R_CAN = np.array([[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]])
 POINTS_PER_SCAN = 4000
 PT = np.dtype([("t", "<u4"), ("x", "<f4"), ("y", "<f4"), ("z", "<f4"), ("r", "u1"), ("tag", "u1"), ("line", "u1")])      # 19 bytes, packed

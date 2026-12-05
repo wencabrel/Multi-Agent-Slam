@@ -11,7 +11,7 @@ scored against the LiDAR-odometry reference (scoring only):
     local F     precision / recall / F of the +-60 s local map over 100 frames of the run, and the chance precision (the same map shifted 6 m)  (experiments/phase7/figure_real_frame.py)
 No code or parameter of the pipeline is changed for these sequences; the reference is built by experiments/phase65/reference_lidar_odometry.py.
 
-usage (torch env, repo root): PYTHONPATH=. python experiments/phase7/heldout_eval.py --seq building1 gym ... [--out outputs/phase7/heldout.json]
+usage (torch env, repo root): PYTHONPATH=. python experiments/phase7/heading_selection/scripts/heldout_eval.py --seq building1 gym ... [--out outputs/phase7/heading_selection/results/heldout.json]
 """
 
 from __future__ import annotations
@@ -24,7 +24,7 @@ from pathlib import Path
 import numpy as np
 from scipy.spatial import cKDTree
 
-REPO = Path(__file__).resolve().parents[2]
+REPO = Path(__file__).resolve().parents[4]
 VERSIONS = [("original", "ahrs_free"), ("+ heading", "gyrobias_free"), ("+ prior", "gyrobias_vel"), ("+ pitch (final)", "gyrobias")]
 
 
@@ -114,7 +114,7 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--seq", nargs="+", required=True)
     ap.add_argument("--cache-dir", type=Path, default=Path("/tmp/heldout_caches"))
-    ap.add_argument("--out", type=Path, default=REPO / "outputs/phase7/heldout.json")
+    ap.add_argument("--out", type=Path, default=REPO / "outputs/phase7/heading_selection/results/heldout.json")
     a = ap.parse_args()
     res = json.loads(a.out.read_text()) if a.out.exists() else {}
     for seq in a.seq:
