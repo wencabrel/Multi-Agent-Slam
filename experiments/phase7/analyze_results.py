@@ -4,11 +4,14 @@ Tables (written to outputs/phase7/):
   T1 odometry      : horizontal and 3-D ATE of the radar-inertial odometry, IMU heading vs gyro heading with the bias estimated from the radar map  (experiments/phase65/radar_inertial_odometry.py)
   T2 association   : accepted edges / supporting queries and whether the pair was fused, per acceptance rule                                          (experiments/phase65/killer_demo.py --accept ...)
   T3 fusion        : map F-score at 1 m against the LiDAR reference: union score and PER-SESSION score, placement vs fused, per variant
-  T4 baselines     : best single session, naive concatenation (field-of-view agents), rigid placement, fused, oracle (reference poses), with the ratios the guideline asks for
+  T4 baselines     : (final pipeline) best single session, naive concatenation (field-of-view agents), rigid placement, fused, oracle (reference poses), with the ratios the guideline asks for
   T5 ablation      : the final pipeline with ONE component removed at a time (heading fix, vote association, tight vote tolerance, local drift field, the fusion step itself); per-session map F-score
                      (experiments/phase65/killer_demo.py runs in outputs/phase7/ablation/; the guideline's own ablations (clusters, mining, FIM) do not apply: those components are not in the method that works)
   T6 bandwidth     : bytes per second per session from packed messages (experiments/phase7/bytes_super4dr.py)
   T7 headroom      : per-session F of placement / fused / the same fusion with PERFECT edges / the oracle (reference poses): how much can relative inter-session edges still gain? (experiments/phase7/headroom.py)
+  T8 heading ATE   : horizontal ATE of IMU heading / standard EKF / bias always / held-out selection on 16 sequences with block-bootstrap 95 % intervals and paired verdicts (heading_selection/scripts/bootstrap_ate.py)
+  T9 heading map F : local-map F with intervals on 9 sequences (heading_selection/scripts/bootstrap_mapf.py)
+  T10 heading choice: the heading model chosen per sequence, its bias and held-out scores (written by radar_inertial_odometry.py next to each trajectory)
 Figure: per-session F-score, placement vs fused (outputs/phase7/fig_per_session_fscore.png).
 Check : a reproducibility check, two independent runs of the same configuration must give identical numbers.
 
@@ -71,7 +74,7 @@ def table_odometry() -> list[dict]:
     rows = []
     for seq in ("canteen", "canteen_night", "library", "library_night"):
         row = {"sequence": seq}
-        for att, fname in (("IMU heading, free velocity", "ahrs_free"), ("IMU heading + velocity prior", "ahrs"), ("heading fix, free velocity", "gyrobias_free"), ("heading fix + velocity prior", "gyrobias_vel"), ("heading fix + velocity prior + mount pitch", "gyrobias")):
+        for att, fname in (("IMU heading, free velocity", "ahrs_free"), ("IMU heading + velocity prior", "ahrs_vel"), ("heading fix, free velocity", "gyrobias_free"), ("heading fix + velocity prior", "gyrobias_vel"), ("heading fix + velocity prior + mount pitch", "gyrobias")):
             f = REPO / f"outputs/phase65/rio_{seq}_{fname}.npz"
             if not f.exists():
                 row[f"{att} horizontal ATE m"] = row[f"{att} 3-D ATE m"] = NA
@@ -139,7 +142,7 @@ def table_fusion() -> list[dict]:
     return rows
 
 
-def table_baselines(variant: str = "vote, local field") -> list[dict]:
+def table_baselines(variant: str = "final pipeline") -> list[dict]:
     rows = []
     for pair in PAIRS:
         d = load(pair, variant)
@@ -165,6 +168,10 @@ ABLATION_DIRS = {                                   # the final pipeline = veloc
     "- heading fix (IMU heading, velocity prior, no pitch; day/night pairs)": lambda pair: f"outputs/phase7/ablation2/ahrs_{TAGS[pair]}",
 }
 TAGS = {"library day/night": "library_dn", "canteen day/night": "canteen_dn", "FOV library": "fov_library", "FOV canteen": "fov_canteen"}
+FINAL = "final pipeline"                                                                       # velocity prior + mounting pitch + vote association + local drift field (outputs/phase7/final): the headline variant of T3 / T4 and the figure
+for _pair, _d in PAIRS.items():
+    _d["dirs"][FINAL] = f"outputs/phase7/final/{TAGS[_pair]}"
+VARIANTS = VARIANTS + [FINAL]
 
 
 def _per_session_mean(d: dict, which: str):
@@ -225,6 +232,69 @@ def table_headroom() -> list[dict]:
     return rows
 
 
+SELECTION = REPO / "outputs/phase7/heading_selection/results"
+HEADING_SEQS = ["canteen", "canteen_night", "library", "library_night", "building1", "building2", "gym", "parking1", "parking2", "straight", "ntu_cp", "ntu_garden", "ntu_nyl", "ntu_loop1", "ntu_loop2", "ntu_loop3"]
+
+
+def _ci(v: dict, key: str = "ate_m") -> str:
+    lo, hi = v["F_ci95" if key == "F" else "ci95"]
+    nd = 3 if key == "F" else 2
+    return f"{v[key]:.{nd}f} [{lo:.{nd}f}, {hi:.{nd}f}]"
+
+
+def table_heading_ate() -> list[dict]:
+    """T8: horizontal ATE (m) of four odometry versions with 95 % block-bootstrap intervals (experiments/phase7/heading_selection/scripts/bootstrap_ate.py) and the paired verdicts; n/a where a version was not run"""
+    f = SELECTION / "bootstrap_ate.json"
+    res = json.loads(f.read_text()) if f.exists() else {}
+    rows = []
+    for seq in HEADING_SEQS:
+        r = res.get(seq)
+        row = {"sequence": seq}
+        for lab, name in (("original", "IMU heading, free velocity"), ("ekf", "standard Doppler+IMU EKF"), ("always", "bias always applied"), ("now", "held-out selection (final)")):
+            v = r["versions"].get(lab) if r else None
+            row[f"{name} horizontal ATE m [95%]"] = _ci(v["h"]) if v else NA
+        for pair in ("now - original", "now - ekf", "now - always"):
+            v = r["pairs"].get(pair) if r else None
+            row[f"final vs {pair.split(' - ')[1]}"] = f"{v['h']['diff_m']:+.2f} ({v['h']['verdict']})" if v else NA
+        rows.append(row)
+    return rows
+
+
+def table_heading_mapf() -> list[dict]:
+    """T9: local-map F-score at 1 m (mean over 100 frames of the run, +-60 s maps) with 95 % block-bootstrap intervals (bootstrap_mapf.py), the paired verdicts, the chance precision of the final version"""
+    rows = []
+    for seq in HEADING_SEQS:
+        f = SELECTION / f"bootstrap_mapf_{seq}.json"
+        r = json.loads(f.read_text()).get(seq) if f.exists() else None
+        row = {"sequence": seq, "frames scored": r["frames_scored"] if r else NA}
+        for lab, name in (("original", "IMU heading, free velocity"), ("always", "bias always applied"), ("now", "held-out selection (final)")):
+            v = r["versions"].get(lab) if r else None
+            row[f"{name} F [95%]"] = _ci(v, "F") if v else NA
+            if lab == "now":
+                row["chance precision (final)"] = v["chance_precision"] if v else NA
+        for pair in ("now - original", "now - always"):
+            v = r["pairs"].get(pair) if r else None
+            row[f"final vs {pair.split(' - ')[1]}"] = f"{v['diff_F']:+.3f} ({v['verdict']})" if v else NA
+        rows.append(row)
+    return rows
+
+
+def table_heading_choice() -> list[dict]:
+    """T10: what the held-out selection chose per sequence, from the record the odometry script saves next to the trajectory (rio_<seq>_gyrobias.json); n/a where that record does not exist"""
+    rows = []
+    for seq in HEADING_SEQS:
+        f = REPO / f"outputs/phase65/rio_{seq}_gyrobias.json"
+        r = json.loads(f.read_text()) if f.exists() else None
+        cv = r.get("cv") if r else None
+        rows.append({"sequence": seq, "heading chosen": r["heading"] if r else NA,
+                     "gyro-z bias deg/s per segment": r["gyro_z_bias_deg_s"] if r else NA,
+                     "held-out score K=1..4 (IMU heading = 1)": " ".join(f"{cv['scores'][k]:.3f}" for k in sorted(cv["scores"], key=int)) if cv else NA,
+                     "standard error of the best": cv["se_of_best"] if cv else NA,
+                     "mounting pitch deg": r.get("mount_pitch_deg", NA) if r else NA})
+    return rows
+
+
+
 def reproducibility_check() -> list[str]:
     """two independent runs of the same configuration (vote, world field) must give the same numbers"""
     msgs = []
@@ -264,7 +334,7 @@ def figure_per_session(out: Path) -> Path | None:
     x, w = 0.0, 0.38
     ticks, labels, first = [], [], True
     for pair in PAIRS:
-        d = load(pair, "vote, local field")
+        d = load(pair, FINAL)
         if d is None or not d.get("fscore_per_session"):
             continue
         ps = d["fscore_per_session"]
@@ -299,7 +369,7 @@ def main() -> None:
     ap.add_argument("--out", type=Path, default=REPO / "outputs/phase7")
     a = ap.parse_args()
     a.out.mkdir(parents=True, exist_ok=True)
-    tables = {"T1_odometry": table_odometry(), "T2_association": table_association(), "T3_fusion": table_fusion(), "T4_baselines": table_baselines(), "T5_ablation": table_ablation(), "T6_bandwidth": table_bandwidth(), "T7_headroom": table_headroom()}
+    tables = {"T1_odometry": table_odometry(), "T2_association": table_association(), "T3_fusion": table_fusion(), "T4_baselines": table_baselines(), "T5_ablation": table_ablation(), "T6_bandwidth": table_bandwidth(), "T7_headroom": table_headroom(), "T8_heading_ate": table_heading_ate(), "T9_heading_mapf": table_heading_mapf(), "T10_heading_choice": table_heading_choice()}
     for name, rows in tables.items():
         print(f"\n## {name}\n{write_table(a.out, name, rows)}")
     (a.out / "results.json").write_text(json.dumps(tables, indent=1, default=str))

@@ -318,7 +318,9 @@ def main() -> None:
         T[:, :3, :3], T[:, :3, 3] = R, p
         np.savez(a.out / f"rio_{s}_{a.attitude}.npz", t=t, T=T, v=v)
         m = traj_eval.evaluate(T, reference_at(a.repo, s, t))
-        print(json.dumps({"seq": s, "attitude": a.attitude, "frames": m["frames"], "path_m": m["path_m"], "ate_m": m["ate_m"], "rpe100_m": m["rpe_m"], "rpe100_deg": m["rpe_deg"], **extra}), flush=True)
+        record = {"seq": s, "attitude": a.attitude, "frames": m["frames"], "path_m": m["path_m"], "ate_m": m["ate_m"], "rpe100_m": m["rpe_m"], "rpe100_deg": m["rpe_deg"], **extra}
+        (a.out / f"rio_{s}_{a.attitude}.json").write_text(json.dumps(record))                    # the same record as the printed line, next to the trajectory (the heading chosen, the bias, the mounting pitch)
+        print(json.dumps(record), flush=True)
 
 
 if __name__ == "__main__":

@@ -14,6 +14,8 @@ from pathlib import Path
 import numpy as np
 import open3d as o3d
 
+o3d.utility.random.seed(0)                                    # the feature-matching RANSAC is random; seeded so that every run draws the same samples
+
 VOX = 0.6
 
 
