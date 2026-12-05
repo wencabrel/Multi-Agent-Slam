@@ -46,6 +46,7 @@ GRAD_THRESH = 5e-4                                            # densification th
 DENSIFY_UNTIL = 0.5                                           # fraction of the iterations during which Gaussians are added
 MV_WINDOW = 0                                                 # multi-view overlap regularisation (Super4DR IV-D, own simpler variant): for every training step, also render two neighbouring images (|i - j| <= MV_WINDOW frames) and add their L1 to the loss, so Gaussians must render consistently across views (reduces overfitting of high-density maps)
 MV_WEIGHT = 0.3
+HOLDOUT_GAP = 1                                               # g > 1: held-out frames are spaced 4g apart and the real images within +-(g-1) frames of each are removed from training (a map is judged where interpolation between real photos fails)
 DEPTH_W = 0.0                                                 # weight of the depth loss (relative L1 between the rendered depth and the radar-anchored monocular depth prior); 0 = off
 DEPTH_MAX = 30.0                                              # the prior is trusted up to this depth (m)
 FAR_OTHER = 18.0                                              # radar_plus: foliage ('other' class) image seeds are kept up to this depth (m)
@@ -240,11 +241,24 @@ def train_and_score(cond, seeds, cams, imgs, sess, img_idx, pc_sky_all, dep_prio
     held = np.zeros(n, bool)
     if holdout is not None:
         held[sess == holdout] = True
+    elif HOLDOUT_GAP > 1:
+        g = HOLDOUT_GAP
+        excl = np.zeros(n, bool)
+        for s in np.unique(sess):
+            ii = np.nonzero(sess == s)[0]
+            for k in range(g + 2, len(ii) - g, 4 * g):
+                held[ii[k]] = True
+                excl[ii[max(0, k - g + 1) : k + g]] = True
+        excl &= ~held
+        log(f"[{cond}] gap protocol g={g} (about {0.4 * g:.1f} m each side): held-out {int(held.sum())}, removed from training {int(excl.sum())}")
     else:
         for s in np.unique(sess):
             ii = np.nonzero(sess == s)[0]
             held[ii[::8]] = True
-    train = np.nonzero(~held)[0]
+    if holdout is None and HOLDOUT_GAP > 1:
+        train = np.nonzero(~held & ~excl)[0]
+    else:
+        train = np.nonzero(~held)[0]
     cc = np.array([c["world_cam"][:3, 3] for c in cams])
     extent = float(1.1 * np.linalg.norm(cc - cc.mean(0), axis=1).max())
     model = GaussianModel(seeds.xyz.astype(np.float64), seeds.rgb, extent, "cuda", init_opacity=seeds.opacity0)
@@ -350,13 +364,15 @@ def train_and_score(cond, seeds, cams, imgs, sess, img_idx, pc_sky_all, dep_prio
         for s in np.unique(sess):
             if not (held & (sess == s)).any():
                 continue
-            ps, ss = [], []
+            ps, ss, ids, nn = [], [], [], []
             for i in np.nonzero((sess == s) & held)[0]:
                 img = rendered(i)[0].clamp(0, 1)
                 gt = imgs[i].float() / 255.0
                 ps.append(psnr(img, gt))
                 ss.append(ssim_m(img, gt))
-            res[str(s)] = {"psnr": float(np.mean(ps)), "ssim": float(np.mean(ss)), "n": len(ps)}
+                ids.append(int(i))
+                nn.append(float(np.linalg.norm(cc[train] - cc[i], axis=1).min()))          # distance (m) to the nearest TRAINING camera: how much data the map has around this view
+            res[str(s)] = {"psnr": float(np.mean(ps)), "ssim": float(np.mean(ss)), "n": len(ps), "per_image_psnr": ps, "per_image_ssim": ss, "image_ids": ids, "nearest_train_cam_m": nn}
         res["all_psnr"] = float(np.mean([res[str(s)]["psnr"] for s in np.unique(sess) if str(s) in res]))
         tr = train[:: max(1, len(train) // 12)]
         res["train_views"] = {"psnr": float(np.mean([psnr(rendered(i)[0].clamp(0, 1), imgs[i].float() / 255.0) for i in tr])),
@@ -402,6 +418,7 @@ def main() -> None:
     ap.add_argument("--aniso-max", type=float, default=0.0)
     ap.add_argument("--far-other", type=float, default=18.0)
     ap.add_argument("--depth-weight", type=float, default=0.0)
+    ap.add_argument("--holdout-gap", type=int, default=1)
     ap.add_argument("--depth-max", type=float, default=30.0)
     ap.add_argument("--far-building", type=float, default=25.0)
     ap.add_argument("--save-model", type=Path, default=None)
@@ -413,11 +430,11 @@ def main() -> None:
     ap.add_argument("--save-renders", type=Path, default=None)
     ap.add_argument("--out", type=Path, default=None)
     a = ap.parse_args()
-    global VOXEL, XYZ_LR, SCALE_K, OP_OTHER, SEED_MODE, HOOD, DENSIFY, TIME_OFFSET, THROTTLE_MS, GRAD_THRESH, DENSIFY_UNTIL, SKY_ENV, EVAL_EVERY, MV_WINDOW, MV_WEIGHT, SKY_PRUNE, ANISO_MAX, SAVE_MODEL, FAR_OTHER, FAR_BUILDING, DEPTH_W, DEPTH_MAX
+    global VOXEL, XYZ_LR, SCALE_K, OP_OTHER, SEED_MODE, HOOD, DENSIFY, TIME_OFFSET, THROTTLE_MS, GRAD_THRESH, DENSIFY_UNTIL, SKY_ENV, EVAL_EVERY, MV_WINDOW, MV_WEIGHT, SKY_PRUNE, ANISO_MAX, SAVE_MODEL, FAR_OTHER, FAR_BUILDING, DEPTH_W, DEPTH_MAX, HOLDOUT_GAP
     TIME_OFFSET, THROTTLE_MS, GRAD_THRESH, DENSIFY_UNTIL, SKY_ENV = a.time_offset, a.throttle_ms, a.grad_thresh, a.densify_until, a.sky_env
     EVAL_EVERY, MV_WINDOW, MV_WEIGHT, SKY_PRUNE, ANISO_MAX, SAVE_MODEL = a.eval_every, a.mv_window, a.mv_weight, a.sky_prune, a.aniso_max, a.save_model
     FAR_OTHER, FAR_BUILDING = a.far_other, a.far_building
-    DEPTH_W, DEPTH_MAX = a.depth_weight, a.depth_max
+    DEPTH_W, DEPTH_MAX, HOLDOUT_GAP = a.depth_weight, a.depth_max, a.holdout_gap
     VOXEL, XYZ_LR, SCALE_K, OP_OTHER, SEED_MODE, DENSIFY = a.voxel, a.xyz_lr, a.scale_k, a.op_other, a.seed_mode, a.densify
     HOOD = np.load(a.hood) if a.hood else None
     repo = a.repo.resolve()
