@@ -103,3 +103,25 @@ def test_the_mounting_pitch_is_recovered_from_radar_and_imu_alone_and_removes_th
         assert abs(np.degrees(est) - p_deg) < 0.2, (p_deg, np.degrees(est))
         fixed = np.einsum("nij,nj->ni", rio.apply_mount_pitch(R, est), v_radar)[:, 2]
         assert abs(fixed.mean()) < 0.005 and np.abs(fixed).max() < 0.02              # the vertical leak is gone
+
+
+def test_heading_choice_keeps_the_imu_heading_when_it_is_good_and_takes_the_bias_fix_when_it_drifts():
+    imu, t, v, static, R = _drive(0.1)
+    yaw0 = np.arctan2(R[0, 1, 0], R[0, 0, 0])
+    tilt = rio._rz(-np.arctan2(R[:, 1, 0], R[:, 0, 0])) @ R
+    fixed = rio._rz(yaw0 + rio.gyro_heading(imu, t, R, np.radians(0.1))) @ tilt          # bias removed: the true heading
+    drift = rio._rz(yaw0 + rio.gyro_heading(imu, t, R, 0.0)) @ tilt                      # the raw gyro heading drifts 0.1 deg/s
+    assert rio.choose_heading(drift, fixed, static, v, t)[0] == "bias"                   # the drifting IMU heading loses
+    assert rio.choose_heading(R, drift, static, v, t)[0] == "imu"                        # a good IMU heading against a wrongly corrected one is kept
+
+
+def test_heading_cv_keeps_a_good_imu_heading_and_repairs_a_drifting_one():
+    imu, t, v, static, R = _drive(0.1)
+    true = np.unwrap(np.arctan2(R[:, 1, 0], R[:, 0, 0]))
+    drifting = rio._rz(np.radians(0.1) * (t - t[0])) @ R                                  # an IMU heading that drifts 0.1 deg/s
+    Rb, info = rio.choose_heading_cv(imu, t, v, static, drifting)
+    err = np.degrees(np.unwrap(np.arctan2(Rb[:, 1, 0], Rb[:, 0, 0])) - true)
+    assert info["heading"] != "imu" and np.abs(err - err[0]).max() < 2.0, (info, np.abs(err - err[0]).max())
+    Rg, info_g = rio.choose_heading_cv(imu, t, v, static, R)                              # the IMU heading is already the true one: whatever is chosen must stay on it
+    err_g = np.degrees(np.unwrap(np.arctan2(Rg[:, 1, 0], Rg[:, 0, 0])) - true)
+    assert np.abs(err_g - err_g[0]).max() < 2.0, (info_g, np.abs(err_g - err_g[0]).max())

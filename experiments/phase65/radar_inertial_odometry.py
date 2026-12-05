@@ -169,6 +169,88 @@ def estimate_gyro_bias(imu, t, v, static, R_ahrs, search_deg_s=(-0.5, 0.5)):
     return float(np.clip(b_hat, bs[lo], bs[hi - 1])), curve
 
 
+def choose_heading(R_imu, R_bias, static, v, t):
+    """label-free choice between the IMU (AHRS) heading and the bias-corrected gyro heading: the one whose accumulated static-point map has fewer occupied cells (the same objective that estimated the bias; no threshold).
+    The bias fit minimises this cost over a free parameter, so it can only look better than the IMU heading when the heading really drifts."""
+    c_imu, c_bias = map_cells(static, R_imu, v, t), map_cells(static, R_bias, v, t)
+    return ("bias", R_bias, c_imu, c_bias) if c_bias < c_imu else ("imu", R_imu, c_imu, c_bias)
+
+
+def _piecewise_bias_heading(imu, t, R_ahrs, bias_deg_s):
+    """gyro heading with a bias that is constant over len(bias_deg_s) equal-duration segments of the run -> attitude (vertical axis from the AHRS tilt)"""
+    tilt = _rz(-np.arctan2(R_ahrs[:, 1, 0], R_ahrs[:, 0, 0])) @ R_ahrs
+    yaw0 = np.arctan2(R_ahrs[0, 1, 0], R_ahrs[0, 0, 0])
+    b = np.radians(np.asarray(bias_deg_s, float))
+    seg = np.minimum(((t - t[0]) / (t[-1] - t[0]) * len(b)).astype(int), len(b) - 1)
+    return _rz(yaw0 + gyro_heading(imu, t, R_ahrs, b[seg])) @ tilt
+
+
+def choose_heading_cv(imu, t, v, static, R_ahrs, block_s: float = 20.0, ks=(1, 2, 3, 4)):
+    """label-free heading model selection by HELD-OUT map sharpness.  Candidates: the IMU (AHRS) heading, or the gyro heading with a bias that is constant over K equal segments of the run (K in ks).
+    The run is cut into block_s blocks that alternate between fold A and fold B; a model is fitted on the occupied-cell count of one fold's static points and scored on the other fold's points (both directions,
+    never on the points it was fitted on); score = held-out cells / the IMU heading's held-out cells, averaged over the two directions.  Rule (one standard error): the simplest model whose score is within one
+    standard error (half the difference of the two directions) of the best, the IMU heading if it is within that band or if no model beats it; the chosen model is refitted on all the points.
+    No reference, no threshold; fixed choices: block_s = 20 s and ks = 1..4 (not tuned).  Measured 2026-12-05 on the ten Super4DR sequences, see the commit message / outputs/phase7/heading_cv.json.
+    -> (R, info)"""
+    n = len(t)
+    blk = ((t - t[0]) // block_s).astype(int)
+    rng = np.random.default_rng(0)
+    Qs = []                                                                          # the same per-frame sample as map_cells
+    for Q in static:
+        Q = Q[(Q[:, 2] >= BAND[0]) & (Q[:, 2] <= BAND[1])]
+        Qs.append(Q[rng.choice(len(Q), 40, replace=False)] if len(Q) > 40 else Q)
+    folds = {"A": blk % 2 == 0, "B": blk % 2 == 1, "all": np.ones(n, bool)}
+    ix = {k: np.concatenate([np.full(len(Qs[f]), f) for f in np.where(m)[0]]) for k, m in folds.items()}
+    pts = {k: np.concatenate([Qs[f] for f in np.where(m)[0]]) for k, m in folds.items()}
+
+    def cells(R, k):
+        p = integrate(R, v, t)
+        c = np.floor((np.einsum("nij,nj->ni", R[ix[k]], pts[k])[:, :2] + p[ix[k], :2]) / 0.5).astype(np.int64)
+        return len(np.unique((c[:, 0] - c[:, 0].min()) * (int(c[:, 1].max() - c[:, 1].min()) + 1) + (c[:, 1] - c[:, 1].min())))
+
+    def fit(K, k, start=None):
+        cost = lambda bs: cells(_piecewise_bias_heading(imu, t, R_ahrs, bs), k)
+        if start is None:                                                            # one constant: coarse grid, fine grid, parabola (as estimate_gyro_bias)
+            curve = [(b, cost([b])) for b in np.arange(-0.5, 0.5001, 0.05)]
+            b0 = min(curve, key=lambda r: r[1])[0]
+            bs_ = np.arange(b0 - 0.05, b0 + 0.0501, 0.01)
+            cs = np.array([cost([b]) for b in bs_])
+            j = int(np.argmin(cs))
+            lo, hi = max(0, j - 2), min(len(bs_), j + 3)
+            a2, a1, _ = np.polyfit(bs_[lo:hi], cs[lo:hi], 2)
+            start = float(np.clip(-a1 / (2 * a2) if a2 > 0 else bs_[j], bs_[lo], bs_[hi - 1]))
+        if K == 1:
+            return [start]
+        bs, c = [start] * K, cost([start] * K)
+        for _ in range(3):                                                           # coordinate descent over the segments
+            for j in range(K):
+                cmin, bmin = min((cost(bs[:j] + [bs[j] + d] + bs[j + 1:]), bs[j] + d) for d in np.arange(-0.08, 0.0801, 0.01))
+                if cmin < c:
+                    c, bs[j] = cmin, bmin
+        return bs
+
+    imu_cost = {k: cells(R_ahrs, k) for k in ("A", "B")}
+    held = {"A": "B", "B": "A"}
+    per_dir, start = {}, {}
+    for K in ks:
+        d = {}
+        for k in ("A", "B"):
+            bs = fit(1, k) if K == 1 else fit(K, k, start=start[k])
+            if K == 1:
+                start[k] = bs[0]
+            d[k] = cells(_piecewise_bias_heading(imu, t, R_ahrs, bs), held[k]) / imu_cost[held[k]]
+        per_dir[K] = d
+    score = {K: (d["A"] + d["B"]) / 2 for K, d in per_dir.items()}
+    best = min(score, key=score.get)
+    se = abs(per_dir[best]["A"] - per_dir[best]["B"]) / 2
+    info = {"scores": {int(K): round(float(s), 4) for K, s in score.items()}, "se_of_best": round(float(se), 4), "best_K": int(best)}
+    if score[best] >= 1.0 or 1.0 <= score[best] + se:
+        return R_ahrs, {**info, "heading": "imu", "bias_deg_s": None}
+    K = min(K for K in ks if score[K] <= score[best] + se)
+    bs = fit(K, "all", start=None if K == 1 else fit(1, "all")[0])
+    return _piecewise_bias_heading(imu, t, R_ahrs, bs), {**info, "heading": f"bias_k{K}", "bias_deg_s": [round(float(b), 4) for b in bs]}
+
+
 def integrate(R, v, t) -> np.ndarray:
     vw = np.einsum("nij,nj->ni", R, v)
     p = np.zeros((len(t), 3))
@@ -201,6 +283,7 @@ def main() -> None:
     ap.add_argument("--attitude", choices=("ahrs", "gyro", "gyrobias"), default="ahrs")
     ap.add_argument("--mount-tilt", choices=("none", "pitch"), default=None, help="radar mounting pitch relative to the IMU, estimated from radar + IMU (estimate_mount_pitch); default: pitch for --attitude gyrobias, none otherwise")
     ap.add_argument("--velocity", choices=("free", "prior"), default=None, help="Doppler ego-velocity: free 3-D fit, or with the ground-robot prior (ego_velocities_prior); default: prior for --attitude gyrobias, free otherwise (the Phase 2 / 6.5 results)")
+    ap.add_argument("--heading", choices=("cv", "select", "bias"), default="cv", help="gyrobias only: cv = held-out model selection (choose_heading_cv: IMU heading or a gyro bias constant over 1-4 segments); select = keep the IMU heading when its map is sharper than the bias-corrected one (choose_heading); bias = always the bias-corrected heading (the earlier results)")
     ap.add_argument("--out", type=Path, default=Path("outputs/phase65"))
     a = ap.parse_args()
     a.out.mkdir(parents=True, exist_ok=True)
@@ -217,6 +300,13 @@ def main() -> None:
             tilt = _rz(-np.arctan2(R_ahrs[:, 1, 0], R_ahrs[:, 0, 0])) @ R_ahrs
             R = _rz(np.arctan2(R_ahrs[0, 1, 0], R_ahrs[0, 0, 0]) + gyro_heading(imu, t, R_ahrs, np.radians(b))) @ tilt
             extra = {"gyro_z_bias_deg_s": round(b, 4), "velocity": a.velocity or "prior"}
+            if a.heading == "cv":
+                R, cvinfo = choose_heading_cv(imu, t, v, static, R_ahrs)
+                extra.update({"heading": cvinfo["heading"], "cv": cvinfo})
+                extra["gyro_z_bias_deg_s"] = cvinfo["bias_deg_s"]                      # None when the IMU heading was kept
+            elif a.heading == "select":
+                which, R, c_imu, c_bias = choose_heading(R_ahrs, R, static, v, t)
+                extra.update({"heading": which, "cells_imu": c_imu, "cells_bias": c_bias})
             if (a.mount_tilt or "pitch") == "pitch":
                 pitch = estimate_mount_pitch(R, v)
                 R = apply_mount_pitch(R, pitch)
