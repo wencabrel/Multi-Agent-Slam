@@ -1,4 +1,4 @@
-# 4D-Super
+# ConsensusMap
 
 Multi-session, decentralized 4D-radar mapping: several radar sessions (or agents) of the same place are brought into one consistent map, without any overlap labels and with a very small message budget between sessions.
 
@@ -6,12 +6,22 @@ The pipeline, in one paragraph. A radar-inertial odometry turns each session int
 
 There is no hardware in this project: everything runs on public datasets.
 
+## Examples
+
+**Heading fix: ConsensusMap snaps the radar map onto the building walls.** A day session and a night session of the same canteen, drawn over the LiDAR reference (grey, used for scoring only). Top row: the standard IMU heading, where the radar walls smear and drift away from the reference. Bottom row: ConsensusMap, with the heading chosen by held-out map sharpness, where the radar walls land on the reference walls. The night session, which alone is the weakest, is brought onto the same walls, so the fused day and night map is sharper than either session alone. The right column zooms into the black box.
+
+![ConsensusMap heading fix: canteen day and night before and after](outputs/phase65_gyrobias/before_after_canteen.png)
+
+**Camera frame, depth and scene labels (map optimizer input).** NTU4DRadLM car park. Left: the camera image; middle: the estimated depth (purple near, red far); right: the labels used to separate ground from structures (sky orange, road green, building red). This is the image side of the Gaussian map optimizer.
+
+![Camera frame, depth and scene labels from the NTU4DRadLM car park](outputs/phase3/recheck/frame_00700.jpg)
+
 ## Datasets
 
 | name | role | where it comes from |
 |---|---|---|
 | NTU4DRadLM | primary: trajectories Garden, Nyl, Loop1, Loop2, Loop3, Cp (Oculii Eagle 4D radar, LiDAR, IMU) | `scripts/download_ntu4dradlm.sh` prints the address |
-| Super4DR self-collected bag | primary: handheld sequences building1, building2, canteen, gym, library, parking1, parking2, straight, plus the night runs canteen_night and library_night | `scripts/download_super4dr_bag.sh` prints the address (Baidu Netdisk, manual download) |
+| Super4DR self-collected bag (recorded and released by the Super4DR authors, the paper we compare against) | primary: handheld sequences building1, building2, canteen, gym, library, parking1, parking2, straight, plus the night runs canteen_night and library_night | `scripts/download_super4dr_bag.sh` prints the address (Baidu Netdisk, manual download) |
 | SNAIL-Radar | held-out second dataset for the fusion experiments (ARS548 and Oculii radars) | `scripts/download_snail_radar.sh` |
 | VoD (View-of-Delft) | secondary, only for the front-end reproduction | `scripts/download_vod.sh` |
 | TJ4DRadSet, Dual Radar | optional backups | `scripts/download_tj4dradset.sh`, `scripts/download_dual_radar.sh` |
@@ -54,7 +64,7 @@ Reference trajectories (LiDAR odometry) are produced once by `experiments/phase6
 ## Repository layout
 
 ```
-4D-Super/
+4D-Super/                 (repository folder; the project is called ConsensusMap)
 ├── GUIDELINE.md            build plan and rules (the single source of truth)
 ├── LOG.md                  history of the work
 ├── UPSTREAM_PINS.md        pinned upstream commits
