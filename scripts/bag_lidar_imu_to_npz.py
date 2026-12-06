@@ -42,17 +42,30 @@ def main() -> None:
             if c.topic == "/imu/data":
                 imu["t"].append(m.header.stamp.sec + 1e-9 * m.header.stamp.nanosec)
                 imu["bt"].append((t - t0) / 1e9)
-                imu["q"].append([m.orientation.x, m.orientation.y, m.orientation.z, m.orientation.w])
+                imu["q"].append(
+                    [m.orientation.x, m.orientation.y, m.orientation.z, m.orientation.w]
+                )
                 imu["g"].append([m.angular_velocity.x, m.angular_velocity.y, m.angular_velocity.z])
-                imu["a"].append([m.linear_acceleration.x, m.linear_acceleration.y, m.linear_acceleration.z])
+                imu["a"].append(
+                    [m.linear_acceleration.x, m.linear_acceleration.y, m.linear_acceleration.z]
+                )
                 continue
             k += 1
             if (k - 1) % STEP:
                 continue
             if m.header.frame_id != "car" or m.point_step != 48 or m.is_bigendian:
-                raise RuntimeError(f"unexpected Hesai message layout: {m.header.frame_id} {m.point_step}")
+                raise RuntimeError(
+                    f"unexpected Hesai message layout: {m.header.frame_id} {m.point_step}"
+                )
             d = np.frombuffer(bytes(m.data), np.uint8).reshape(-1, 48)
-            xyz = np.stack([d[:, 0:4].copy().view("<f4")[:, 0], d[:, 4:8].copy().view("<f4")[:, 0], d[:, 8:12].copy().view("<f4")[:, 0]], 1)
+            xyz = np.stack(
+                [
+                    d[:, 0:4].copy().view("<f4")[:, 0],
+                    d[:, 4:8].copy().view("<f4")[:, 0],
+                    d[:, 8:12].copy().view("<f4")[:, 0],
+                ],
+                1,
+            )
             rr = np.linalg.norm(xyz, axis=1)
             ok = np.isfinite(rr) & (rr >= RMIN) & (rr <= RMAX)
             xyz = xyz[ok]
@@ -62,9 +75,21 @@ def main() -> None:
             off.append(off[-1] + len(xyz))
             st.append(m.header.stamp.sec + 1e-9 * m.header.stamp.nanosec)
             bt.append((t - t0) / 1e9)
-    np.savez(a.output, lid_pts=np.concatenate(pts), lid_off=np.array(off, np.int64), lid_stamp=np.array(st), lid_bag_time=np.array(bt),
-             imu_t=np.array(imu["t"]), imu_bag_time=np.array(imu["bt"]), imu_q=np.array(imu["q"]), imu_gyro=np.array(imu["g"]), imu_acc=np.array(imu["a"]))
-    print(f"{a.input.name}: {len(st)} scans ({off[-1]} points), {len(imu['t'])} IMU samples, duration {bt[-1] - bt[0]:.0f} s")
+    np.savez(
+        a.output,
+        lid_pts=np.concatenate(pts),
+        lid_off=np.array(off, np.int64),
+        lid_stamp=np.array(st),
+        lid_bag_time=np.array(bt),
+        imu_t=np.array(imu["t"]),
+        imu_bag_time=np.array(imu["bt"]),
+        imu_q=np.array(imu["q"]),
+        imu_gyro=np.array(imu["g"]),
+        imu_acc=np.array(imu["a"]),
+    )
+    print(
+        f"{a.input.name}: {len(st)} scans ({off[-1]} points), {len(imu['t'])} IMU samples, duration {bt[-1] - bt[0]:.0f} s"
+    )
 
 
 if __name__ == "__main__":

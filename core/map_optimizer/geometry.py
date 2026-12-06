@@ -21,7 +21,11 @@ def _se3(R, t):
 
 
 def _kv(path):
-    return {ln.split(":")[0].strip(): np.array(ln.split(":", 1)[1].split(), float) for ln in Path(path).read_text().splitlines() if ":" in ln and not ln.startswith("#")}
+    return {
+        ln.split(":")[0].strip(): np.array(ln.split(":", 1)[1].split(), float)
+        for ln in Path(path).read_text().splitlines()
+        if ":" in ln and not ln.startswith("#")
+    }
 
 
 class CpRig:
@@ -30,21 +34,28 @@ class CpRig:
     def __init__(self, repo, traj="cp"):
         repo = Path(repo)
         d = np.loadtxt(repo / "data/ntu4dradlm" / traj / "gt_odom.txt")
-        self.t_gt, self.p_gt, self.q_gt = d[:, 0], d[:, 1:4], d[:, 4:8]          # tx ty tz qx qy qz qw
+        self.t_gt, self.p_gt, self.q_gt = d[:, 0], d[:, 1:4], d[:, 4:8]  # tx ty tz qx qy qz qw
         self.slerp = Slerp(self.t_gt, Rotation.from_quat(self.q_gt))
         cal = repo / "data/ntu4dradlm/calib"
         v = _kv(cal / "calib_radar_to_livox.txt")
-        self.E = _se3(v["R"].reshape(3, 3), v["T"])                               # livox <- radar
+        self.E = _se3(v["R"].reshape(3, 3), v["T"])  # livox <- radar
         v = _kv(cal / "calib_radar_to_rgb.txt")
-        self.C = _se3(v["R"].reshape(3, 3), v["T"])                               # cam <- radar
+        self.C = _se3(v["R"].reshape(3, 3), v["T"])  # cam <- radar
         c = _kv(cal / "calib_cam_rgb.txt")
-        self.K, self.dist, self.size = c["K_00"].reshape(3, 3), c["D_00"][:5], tuple(int(x) for x in c["S_00"])   # size (W, H)
+        self.K, self.dist, self.size = (
+            c["K_00"].reshape(3, 3),
+            c["D_00"][:5],
+            tuple(int(x) for x in c["S_00"]),
+        )  # size (W, H)
 
     def G(self, t):
         """world <- livox at time t [4, 4] (None if t is outside the ground truth)."""
         if t < self.t_gt[0] or t > self.t_gt[-1]:
             return None
-        return _se3(self.slerp([t]).as_matrix()[0], [np.interp(t, self.t_gt, self.p_gt[:, k]) for k in range(3)])
+        return _se3(
+            self.slerp([t]).as_matrix()[0],
+            [np.interp(t, self.t_gt, self.p_gt[:, k]) for k in range(3)],
+        )
 
     def world_radar(self, t):
         G = self.G(t)
@@ -57,7 +68,8 @@ class CpRig:
 
 class EstimatedRig(CpRig):
     """The same rig with the Livox-frame pose G(t) replaced by an ESTIMATED radar trajectory (position linear, rotation slerp), so that every downstream step (radar map, ground completion, cameras) takes its
-    poses from the odometry instead of the reference.  est_T: [K, 4, 4] world <- radar poses at est_t (already expressed in the world frame used for scoring, e.g. rigidly aligned to the reference)."""
+    poses from the odometry instead of the reference.  est_T: [K, 4, 4] world <- radar poses at est_t (already expressed in the world frame used for scoring, e.g. rigidly aligned to the reference).
+    """
 
     def __init__(self, repo, est_t, est_T, traj="cp"):
         super().__init__(repo, traj)
@@ -69,8 +81,11 @@ class EstimatedRig(CpRig):
     def G(self, t):
         if t < self._t[0] or t > self._t[-1]:
             return None
-        Tr = _se3(self._slerp([t]).as_matrix()[0], [np.interp(t, self._t, self._p[:, k]) for k in range(3)])
-        return Tr @ self._Einv                                                    # world_radar = G @ E
+        Tr = _se3(
+            self._slerp([t]).as_matrix()[0],
+            [np.interp(t, self._t, self._p[:, k]) for k in range(3)],
+        )
+        return Tr @ self._Einv  # world_radar = G @ E
 
 
 def undistort_maps(K, dist, size):
@@ -108,4 +123,10 @@ def fscore_cd_mhd(pred: np.ndarray, gt: np.ndarray, tau: float = 0.3):
     d_gp, _ = cKDTree(pred).query(gt)
     p, r = float((d_pg < tau).mean()), float((d_gp < tau).mean())
     f = 0.0 if p + r == 0 else 2 * p * r / (p + r)
-    return {"precision": p, "recall": r, "fscore": f, "cd": float(0.5 * (d_pg.mean() + d_gp.mean())), "mhd": float(max(d_pg.mean(), d_gp.mean()))}
+    return {
+        "precision": p,
+        "recall": r,
+        "fscore": f,
+        "cd": float(0.5 * (d_pg.mean() + d_gp.mean())),
+        "mhd": float(max(d_pg.mean(), d_gp.mean())),
+    }

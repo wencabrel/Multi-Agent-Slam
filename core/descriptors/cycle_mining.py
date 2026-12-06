@@ -38,8 +38,8 @@ import numpy as np
 import torch
 
 DELTAS_DEFAULT = (3, 5, 10, 20)
-CENTROID_TOL_M = 1.0   # GUIDELINE Step 5.3
-FAR_NEG_M = 50.0       # GUIDELINE Step 5.3
+CENTROID_TOL_M = 1.0  # GUIDELINE Step 5.3
+FAR_NEG_M = 50.0  # GUIDELINE Step 5.3
 
 
 @dataclass
@@ -47,23 +47,23 @@ class CyclePair:
     """One geometric (anchor, positive) match; negatives are added later."""
 
     anchor_kf: int
-    anchor: int                # cluster index within anchor_kf
+    anchor: int  # cluster index within anchor_kf
     positive_kf: int
-    positive: int              # cluster index within positive_kf
+    positive: int  # cluster index within positive_kf
     delta: int
-    anchor_centroid_world: np.ndarray                  # [3], session frame
-    cluster_centroids_world_by_kf: list[np.ndarray]    # [K][L_kf, 3], session frame
+    anchor_centroid_world: np.ndarray  # [3], session frame
+    cluster_centroids_world_by_kf: list[np.ndarray]  # [K][L_kf, 3], session frame
 
 
 @dataclass
 class TripletSet:
-    anchor_kf: np.ndarray       # [M] int
-    anchor: np.ndarray          # [M] cluster index within anchor_kf
-    positive_kf: np.ndarray     # [M] int
-    positive: np.ndarray        # [M] cluster index within positive_kf
-    delta: np.ndarray           # [M] in keyframes
+    anchor_kf: np.ndarray  # [M] int
+    anchor: np.ndarray  # [M] cluster index within anchor_kf
+    positive_kf: np.ndarray  # [M] int
+    positive: np.ndarray  # [M] cluster index within positive_kf
+    delta: np.ndarray  # [M] in keyframes
     neg_same_frame: np.ndarray  # [M] cluster index in anchor_kf, or -1 if none
-    neg_far: np.ndarray         # [M] cluster index in anchor_kf, or -1 if none
+    neg_far: np.ndarray  # [M] cluster index in anchor_kf, or -1 if none
 
 
 # ---------------------------------------------------------------------------- utils
@@ -131,13 +131,17 @@ def mine_cycle_pairs(
             for ai, pj in enumerate(matches):
                 if pj < 0:
                     continue
-                out.append(CyclePair(
-                    anchor_kf=int(t), anchor=int(ai),
-                    positive_kf=int(u), positive=int(pj),
-                    delta=int(delta),
-                    anchor_centroid_world=centroids_world[t][ai],
-                    cluster_centroids_world_by_kf=centroids_world,
-                ))
+                out.append(
+                    CyclePair(
+                        anchor_kf=int(t),
+                        anchor=int(ai),
+                        positive_kf=int(u),
+                        positive=int(pj),
+                        delta=int(delta),
+                        anchor_centroid_world=centroids_world[t][ai],
+                        cluster_centroids_world_by_kf=centroids_world,
+                    )
+                )
     return out
 
 
@@ -176,13 +180,21 @@ def add_hard_negatives(
         Dn = D / nrm
         q = Dn[pair.anchor]
         sim = Dn @ q
-        mask = np.ones(n_cl, bool); mask[pair.anchor] = False
+        mask = np.ones(n_cl, bool)
+        mask[pair.anchor] = False
         if mask.any():
             nsf[m] = int(np.flatnonzero(mask)[sim[mask].argmax()])
         centroids_w = pair.cluster_centroids_world_by_kf[kf]
         dists = np.linalg.norm(centroids_w - pair.anchor_centroid_world[None, :], axis=1)
-        far = (dists > far_m)
+        far = dists > far_m
         if far.any():
             nfr[m] = int(np.flatnonzero(far)[sim[far].argmax()])
-    return TripletSet(anchor_kf=a_kf, anchor=a, positive_kf=p_kf, positive=p, delta=dlt,
-                      neg_same_frame=nsf, neg_far=nfr)
+    return TripletSet(
+        anchor_kf=a_kf,
+        anchor=a,
+        positive_kf=p_kf,
+        positive=p,
+        delta=dlt,
+        neg_same_frame=nsf,
+        neg_far=nfr,
+    )

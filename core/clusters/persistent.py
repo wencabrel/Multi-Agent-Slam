@@ -30,7 +30,9 @@ class PersistentCluster:
 
 
 def persistent_clusters(
-    points_per_kf: list[np.ndarray], poses: list[np.ndarray], min_persistence: float = MIN_PERSISTENCE
+    points_per_kf: list[np.ndarray],
+    poses: list[np.ndarray],
+    min_persistence: float = MIN_PERSISTENCE,
 ) -> list[PersistentCluster]:
     """points_per_kf: K arrays [n_k, 5] (x, y, z, rrv, rcs) in each keyframe's own frame, n_k may be
     0. poses: K SE(3) [4, 4] mapping keyframe k into the common reference frame (odometry).
@@ -41,14 +43,17 @@ def persistent_clusters(
     if any(p.ndim != 2 or p.shape[1] != 5 for p in points_per_kf):
         raise ValueError("each keyframe must be [n, 5] (x, y, z, rrv, rcs)")
     xyz = np.concatenate(
-        [p[:, :3] @ np.asarray(T)[:3, :3].T + np.asarray(T)[:3, 3] for p, T in zip(points_per_kf, poses)]
+        [
+            p[:, :3] @ np.asarray(T)[:3, :3].T + np.asarray(T)[:3, 3]
+            for p, T in zip(points_per_kf, poses)
+        ]
     )
     kf = np.repeat(np.arange(k), [len(p) for p in points_per_kf])
     if len(xyz) < MIN_CLUSTER_SIZE:
         return []
-    labels = hdbscan.HDBSCAN(min_cluster_size=MIN_CLUSTER_SIZE, min_samples=MIN_SAMPLES).fit_predict(
-        xyz[:, :2]
-    )
+    labels = hdbscan.HDBSCAN(
+        min_cluster_size=MIN_CLUSTER_SIZE, min_samples=MIN_SAMPLES
+    ).fit_predict(xyz[:, :2])
     out = []
     for lab in np.unique(labels[labels >= 0]):
         m = np.flatnonzero(labels == lab)

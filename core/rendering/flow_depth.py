@@ -17,7 +17,7 @@ import numpy as np
 
 _DIS = None
 _RAFT = None
-FLOW_BACKEND = "dis"          # "dis" (OpenCV, CPU) or "raft" (torchvision RAFT-large, pretrained, GPU)
+FLOW_BACKEND = "dis"  # "dis" (OpenCV, CPU) or "raft" (torchvision RAFT-large, pretrained, GPU)
 
 
 def raft_flow(a_gray: np.ndarray, b_gray: np.ndarray, iters: int = 12) -> np.ndarray:
@@ -29,7 +29,10 @@ def raft_flow(a_gray: np.ndarray, b_gray: np.ndarray, iters: int = 12) -> np.nda
         from torchvision.models.optical_flow import Raft_Large_Weights, raft_large
 
         _RAFT = raft_large(weights=Raft_Large_Weights.DEFAULT).eval().cuda()
-    to = lambda g: torch.from_numpy(np.repeat(g[None], 3, 0)).float().cuda()[None] / 127.5 - 1.0
+
+    def to(g):
+        return torch.from_numpy(np.repeat(g[None], 3, 0)).float().cuda()[None] / 127.5 - 1.0
+
     with torch.no_grad():
         f = _RAFT(to(a_gray), to(b_gray), num_flow_updates=iters)[-1][0]
     return f.permute(1, 2, 0).cpu().numpy().astype(np.float32)
@@ -45,14 +48,31 @@ def dense_flow(a_gray: np.ndarray, b_gray: np.ndarray) -> np.ndarray:
     return _DIS.calc(a_gray, b_gray, None)
 
 
-def triangulated_depth(target_cam: np.ndarray, cam_a: np.ndarray, cam_b: np.ndarray, a_gray: np.ndarray, b_gray: np.ndarray, K: np.ndarray, far: float = 200.0, d_min: float = 1.0,
-                       flows: tuple | None = None) -> np.ndarray:
+def triangulated_depth(
+    target_cam: np.ndarray,
+    cam_a: np.ndarray,
+    cam_b: np.ndarray,
+    a_gray: np.ndarray,
+    b_gray: np.ndarray,
+    K: np.ndarray,
+    far: float = 200.0,
+    d_min: float = 1.0,
+    flows: tuple | None = None,
+) -> np.ndarray:
     """-> depth [H, W] float32 (metres, z in the target camera).  Cameras are world <- camera (OpenCV).  flows = (f a->b, r b->a) overrides the estimated flow (used by the tests with the exact flow)."""
     H, W = a_gray.shape
     f, r = flows if flows is not None else (dense_flow(a_gray, b_gray), dense_flow(b_gray, a_gray))
     gx, gy = np.meshgrid(np.arange(W, dtype=np.float32), np.arange(H, dtype=np.float32))
-    xa = np.stack([gx + 0.5 * r[..., 0], gy + 0.5 * r[..., 1]], -1).reshape(-1, 2).T.astype(np.float64)
-    xb = np.stack([gx + 0.5 * f[..., 0], gy + 0.5 * f[..., 1]], -1).reshape(-1, 2).T.astype(np.float64)
+    xa = (
+        np.stack([gx + 0.5 * r[..., 0], gy + 0.5 * r[..., 1]], -1)
+        .reshape(-1, 2)
+        .T.astype(np.float64)
+    )
+    xb = (
+        np.stack([gx + 0.5 * f[..., 0], gy + 0.5 * f[..., 1]], -1)
+        .reshape(-1, 2)
+        .T.astype(np.float64)
+    )
     Pa = K @ np.linalg.inv(cam_a)[:3]
     Pb = K @ np.linalg.inv(cam_b)[:3]
     X = cv2.triangulatePoints(Pa, Pb, xa, xb)
@@ -62,10 +82,21 @@ def triangulated_depth(target_cam: np.ndarray, cam_a: np.ndarray, cam_b: np.ndar
     return np.where(np.isfinite(z) & (z > d_min), np.clip(z, d_min, far), far).astype(np.float32)
 
 
-def reference_depth(cam_a: np.ndarray, cam_b: np.ndarray, a_gray: np.ndarray, b_gray: np.ndarray, K: np.ndarray, d_min: float = 1.0, far: float = 200.0, fb_tol: float = 1.5, flows: tuple | None = None):
+def reference_depth(
+    cam_a: np.ndarray,
+    cam_b: np.ndarray,
+    a_gray: np.ndarray,
+    b_gray: np.ndarray,
+    K: np.ndarray,
+    d_min: float = 1.0,
+    far: float = 200.0,
+    fb_tol: float = 1.5,
+    flows: tuple | None = None,
+):
     """Depth of the pixels of source a (z in a's camera frame) from the flow a -> b, triangulated with the known poses; -> (depth [H, W] float32, valid [H, W] bool).
     A pixel is valid when the flow lands inside b and is forward-backward consistent (|f(x) + r(x + f(x))| < fb_tol px) and the triangulated point lies in front of both cameras.
-    Use for a target that is NOT between the two sources: the depth of each source is later forward-warped into the target view (core/rendering/ibr.py: splat_depth)."""
+    Use for a target that is NOT between the two sources: the depth of each source is later forward-warped into the target view (core/rendering/ibr.py: splat_depth).
+    """
     H, W = a_gray.shape
     f, r = flows if flows is not None else (dense_flow(a_gray, b_gray), dense_flow(b_gray, a_gray))
     gx, gy = np.meshgrid(np.arange(W, dtype=np.float32), np.arange(H, dtype=np.float32))
@@ -75,7 +106,12 @@ def reference_depth(cam_a: np.ndarray, cam_b: np.ndarray, a_gray: np.ndarray, b_
     consistent = np.hypot(f[..., 0] + rb[..., 0], f[..., 1] + rb[..., 1]) < fb_tol
     Pa = K @ np.linalg.inv(cam_a)[:3]
     Pb = K @ np.linalg.inv(cam_b)[:3]
-    X = cv2.triangulatePoints(Pa, Pb, np.stack([gx, gy], -1).reshape(-1, 2).T.astype(np.float64), np.stack([xbx, xby], -1).reshape(-1, 2).T.astype(np.float64))
+    X = cv2.triangulatePoints(
+        Pa,
+        Pb,
+        np.stack([gx, gy], -1).reshape(-1, 2).T.astype(np.float64),
+        np.stack([xbx, xby], -1).reshape(-1, 2).T.astype(np.float64),
+    )
     with np.errstate(divide="ignore", invalid="ignore"):
         Xw = (X[:3] / X[3]).T
     h = np.c_[Xw, np.ones(len(Xw))].T

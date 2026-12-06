@@ -17,8 +17,10 @@ from collections import defaultdict
 
 import numpy as np
 
-HDR = struct.Struct("<BBIH")                  # 8 bytes
-EDGE = struct.Struct("<BBIBI3f")              # 23 bytes: type, owner session, owner keyframe, other session, other keyframe, relative pose
+HDR = struct.Struct("<BBIH")  # 8 bytes
+EDGE = struct.Struct(
+    "<BBIBI3f"
+)  # 23 bytes: type, owner session, owner keyframe, other session, other keyframe, relative pose
 T_BROADCAST, T_EDGE, T_POSES = 1, 2, 3
 RING_DIM = 10
 
@@ -27,7 +29,12 @@ def pack_broadcast(session: int, kf: int, pose, ring: np.ndarray, xy: np.ndarray
     xy = np.asarray(xy, np.float16).reshape(-1, 2)
     r = np.zeros(RING_DIM, np.float16)
     r[: min(RING_DIM, len(ring))] = np.asarray(ring, np.float16)[:RING_DIM]
-    return HDR.pack(T_BROADCAST, session, kf, len(xy)) + np.asarray(pose, np.float32).tobytes() + r.tobytes() + xy.tobytes()
+    return (
+        HDR.pack(T_BROADCAST, session, kf, len(xy))
+        + np.asarray(pose, np.float32).tobytes()
+        + r.tobytes()
+        + xy.tobytes()
+    )
 
 
 def unpack_broadcast(b: bytes):
@@ -71,9 +78,15 @@ class ByteMeter:
         self.rows.append((kind, session, float(t), int(nbytes)))
 
     def total(self, kind=None, session=None) -> int:
-        return sum(r[3] for r in self.rows if (kind is None or r[0] == kind) and (session is None or r[1] == session))
+        return sum(
+            r[3]
+            for r in self.rows
+            if (kind is None or r[0] == kind) and (session is None or r[1] == session)
+        )
 
-    def per_window(self, session: int, t0: float, t1: float, window_s: float = 10.0, kinds=None) -> np.ndarray:
+    def per_window(
+        self, session: int, t0: float, t1: float, window_s: float = 10.0, kinds=None
+    ) -> np.ndarray:
         """bytes per second of `session` in consecutive windows of window_s over [t0, t1]."""
         n = max(1, int(np.ceil((t1 - t0) / window_s)))
         out = np.zeros(n)

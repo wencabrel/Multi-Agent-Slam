@@ -3,8 +3,6 @@
 import numpy as np
 
 from core.radar.attitude import (
-    GATE_DEFAULT,
-    KP_DEFAULT,
     gravity_align,
     integrate_mahony,
 )
@@ -40,6 +38,7 @@ def test_feedback_converges_to_level_when_bias_present():
     # Without feedback: pitch grows to 0.5 rad after 10 s
     R_no = integrate_mahony(t, gyro, acc, bias=np.zeros(3), kp=0.0)
     from scipy.spatial.transform import Rotation
+
     pitch_no = Rotation.from_matrix(R_no[-1]).as_euler("zyx")[1]
     assert abs(pitch_no) > 0.3
     # With feedback: pitch stays bounded
@@ -56,6 +55,7 @@ def test_feedback_does_not_disturb_yaw():
     gyro[:, 2] = 0.2
     acc = np.tile([0, 0, 9.81], (n, 1))
     from scipy.spatial.transform import Rotation
+
     R_no = integrate_mahony(t, gyro, acc, bias=np.zeros(3), kp=0.0)
     R_fb = integrate_mahony(t, gyro, acc, bias=np.zeros(3), kp=0.5, gate=0.1)
     yaw_no = Rotation.from_matrix(R_no[-1]).as_euler("zyx")[0]
@@ -71,10 +71,12 @@ def test_cruise_mode_activates_only_above_speed_threshold():
     gyro = np.tile(bias, (n, 1))
     acc = np.tile([0, 0, 9.81], (n, 1))
     from core.radar.attitude import SPEED_MIN_CRUISE, integrate_mahony
+
     # Low speed -> cruise disabled -> bias drift accumulates
     speed_slow = np.full(n, 1.0)
     R_slow = integrate_mahony(t, gyro, acc, bias=np.zeros(3), kp=0.0, speed=speed_slow)
     from scipy.spatial.transform import Rotation
+
     pitch_slow = Rotation.from_matrix(R_slow[-1]).as_euler("zyx")[1]
     assert abs(pitch_slow) > 0.3
     # High speed -> cruise fires -> pitch drift suppressed
@@ -92,8 +94,8 @@ def test_cruise_requires_smooth_motion_not_just_high_speed():
     acc = np.tile([0, 0, 9.81], (n, 1))
     speed_fast = np.full(n, 10.0)
     from core.radar.attitude import integrate_mahony
+
     R = integrate_mahony(t, gyro, acc, bias=np.zeros(3), kp=0.0, speed=speed_fast)
-    from scipy.spatial.transform import Rotation
     body_up = R[-1].T @ np.array([0, 0, 1.0])
     # cruise suppressed by high gyro -> body_up drifts in xy (gravity drifts from world-z)
     tilt_angle = np.arccos(body_up[2])
@@ -106,9 +108,13 @@ def test_causal_lowpass_keeps_gravity_and_removes_gait_accelerations():
     rate = 200.0
     t = np.arange(0, 20, 1 / rate)
     g = np.array([0.0, 0.0, 9.81])
-    gait = 2.5 * np.sin(2 * np.pi * 2.0 * t)[:, None] * np.array([1.0, 0.3, 0.5])      # 2 Hz walking accelerations, +-2.5 m/s^2
+    gait = (
+        2.5 * np.sin(2 * np.pi * 2.0 * t)[:, None] * np.array([1.0, 0.3, 0.5])
+    )  # 2 Hz walking accelerations, +-2.5 m/s^2
     acc = g + gait
-    out = causal_lowpass(acc, rate, 1.0)[int(5 * rate):]
-    assert np.abs(out - g).max() < 0.5                                                  # gravity direction survives
-    assert np.abs(acc[int(5 * rate):] - g).max() > 2.0                                  # the raw signal does not
-    assert np.allclose(causal_lowpass(np.tile(g, (50, 1)), rate, 1.0)[0], g * (1 / (1 * rate + 1)), atol=1e-9)   # causal: the first sample depends only on itself
+    out = causal_lowpass(acc, rate, 1.0)[int(5 * rate) :]
+    assert np.abs(out - g).max() < 0.5  # gravity direction survives
+    assert np.abs(acc[int(5 * rate) :] - g).max() > 2.0  # the raw signal does not
+    assert np.allclose(
+        causal_lowpass(np.tile(g, (50, 1)), rate, 1.0)[0], g * (1 / (1 * rate + 1)), atol=1e-9
+    )  # causal: the first sample depends only on itself

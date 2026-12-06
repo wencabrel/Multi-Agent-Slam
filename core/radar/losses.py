@@ -341,7 +341,9 @@ def compute_losses(
     hp = hp or LossHyperparams()
     for k in ("p_src", "p_tgt", "f_src", "f_tgt", "R", "t"):  # fail before SVD / cdist do
         _check(f"input_{k}", getattr(inp, k), inp)
-    v_src, v_tgt = _ones_like_mask(inp.p_src, inp.valid_src), _ones_like_mask(inp.p_tgt, inp.valid_tgt)
+    v_src, v_tgt = _ones_like_mask(inp.p_src, inp.valid_src), _ones_like_mask(
+        inp.p_tgt, inp.valid_tgt
+    )
     p_hat = warp(inp.p_src, inp.R, inp.t)  # P_hat^s = T(P^s), T maps source into target
     terms = dict(
         cd=l_cd(p_hat, inp.p_tgt, inp.cluster_src, inp.cluster_tgt, v_src, v_tgt, hp),

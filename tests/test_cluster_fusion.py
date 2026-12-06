@@ -1,18 +1,26 @@
 import numpy as np
 
 from core.fusion.cluster_fusion import fused_shifts
-from core.uncertainty.propagation import fuse_information, lever_arm_covariance, pose_sigma_from_anchors
+from core.uncertainty.propagation import (
+    fuse_information,
+    lever_arm_covariance,
+    pose_sigma_from_anchors,
+)
 from core.uncertainty.radar_fim import RadarNoise, cluster_covariance, point_covariances
 
 
 def test_information_fusion_weights_the_tighter_estimate():
-    x, S = fuse_information([np.array([0.0, 0.0]), np.array([1.0, 0.0])], [np.eye(2) * 0.01, np.eye(2) * 1.0])
+    x, S = fuse_information(
+        [np.array([0.0, 0.0]), np.array([1.0, 0.0])], [np.eye(2) * 0.01, np.eye(2) * 1.0]
+    )
     assert x[0] < 0.02 and S[0, 0] < 0.01
 
 
 def test_point_covariance_is_range_and_cross_range():
     xyz = np.array([[10.0, 0.0, 0.0]])
-    C = point_covariances(xyz, np.array([30.0]), RadarNoise(sigma_r=(0.1,) * 3, sigma_t=(0.2,) * 3))[0]
+    C = point_covariances(
+        xyz, np.array([30.0]), RadarNoise(sigma_r=(0.1,) * 3, sigma_t=(0.2,) * 3)
+    )[0]
     assert np.allclose(np.diag(C), [0.01, 0.04, 0.04])
 
 
@@ -35,7 +43,16 @@ def test_lever_arm_adds_cross_direction_only():
 
 def test_fused_shifts_move_the_loose_cluster_most():
     xa, xb = np.array([[0.0, 0.0]]), np.array([[1.0, 0.0]])
-    sa, sb = fused_shifts(xa, np.array([np.eye(2) * 1.0]), xb, np.array([np.eye(2) * 0.01]), np.array([[0, 0]]), "fim")
+    sa, sb = fused_shifts(
+        xa, np.array([np.eye(2) * 1.0]), xb, np.array([np.eye(2) * 0.01]), np.array([[0, 0]]), "fim"
+    )
     assert abs(sa[0, 0]) > 0.9 and abs(sb[0, 0]) < 0.02
-    ua, ub = fused_shifts(xa, np.array([np.eye(2) * 1.0]), xb, np.array([np.eye(2) * 0.01]), np.array([[0, 0]]), "uniform")
+    ua, ub = fused_shifts(
+        xa,
+        np.array([np.eye(2) * 1.0]),
+        xb,
+        np.array([np.eye(2) * 0.01]),
+        np.array([[0, 0]]),
+        "uniform",
+    )
     assert np.allclose(ua, [[0.5, 0]]) and np.allclose(ub, [[-0.5, 0]])

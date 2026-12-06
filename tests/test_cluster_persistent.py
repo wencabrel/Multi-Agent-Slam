@@ -51,10 +51,19 @@ def test_constants_follow_the_guideline():
 
 def test_persistence_counts_keyframes_and_drops_below_threshold():
     poses = [np.eye(4)] * K
-    seen = [(CENTRES[0], range(5)), (CENTRES[1], {0, 1}), (CENTRES[2], {3}), (CENTRES[3], {1, 2, 4})]
+    seen = [
+        (CENTRES[0], range(5)),
+        (CENTRES[1], {0, 1}),
+        (CENTRES[2], {3}),
+        (CENTRES[3], {1, 2, 4}),
+    ]
     cl = persistent_clusters(_scene(poses, seen), poses)
     got = sorted((round(c.persistence, 3), tuple(np.round(c.centroid[:2]))) for c in cl)
-    assert got == [(0.4, (30.0, 0.0)), (0.6, (30.0, 30.0)), (1.0, (0.0, 0.0))]  # 1-of-5 blob dropped
+    assert got == [
+        (0.4, (30.0, 0.0)),
+        (0.6, (30.0, 30.0)),
+        (1.0, (0.0, 0.0)),
+    ]  # 1-of-5 blob dropped
     assert all(isinstance(c, PersistentCluster) for c in cl)
 
 

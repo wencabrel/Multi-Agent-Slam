@@ -34,6 +34,10 @@ def test_iou_known_values():
 def test_match_respects_radius_and_takes_nearest():
     ka = [inv.cells(np.array([[0.5, 0.5]])), inv.cells(np.array([[10.5, 0.5]]))]
     kb = [inv.cells(np.array([[0.5, 0.5]])), inv.cells(np.array([[1.5, 0.5]]))]
-    r = inv.match_iou(np.array([[0.0, 0.0], [10.0, 0.0]]), np.array([[0.5, 0.0], [3.0, 0.0]]), ka, kb, r=2.0)
+    r = inv.match_iou(
+        np.array([[0.0, 0.0], [10.0, 0.0]]), np.array([[0.5, 0.0], [3.0, 0.0]]), ka, kb, r=2.0
+    )
     assert r[0] == 1.0 and np.isnan(r[1])
-    assert np.isnan(inv.match_iou(np.array([[0.0, 0.0]]), np.zeros((0, 2)), ka[:1], [], r=2.0)).all()
+    assert np.isnan(
+        inv.match_iou(np.array([[0.0, 0.0]]), np.zeros((0, 2)), ka[:1], [], r=2.0)
+    ).all()

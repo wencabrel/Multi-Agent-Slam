@@ -67,7 +67,8 @@ def _rolling_mean(x: np.ndarray, w: int) -> np.ndarray:
 def causal_lowpass(x: np.ndarray, rate_hz: float, tau_s: float) -> np.ndarray:
     """First-order causal low-pass (exponential moving average, time constant tau_s) along axis 0.  Handheld walking accelerations are roughly periodic (gait), so they average out over about a second
     while gravity does not: the accelerometer filtered this way is a usable gravity direction even though the instantaneous |a| is far from g (measured NTU4DRadLM handheld sequences, 2026-12-03: gating on the
-    instantaneous |a| = g, as the vehicle mode does, almost never passes while walking, so pitch / roll had to be integrated from the gyro alone and drifted by up to 15 deg)."""
+    instantaneous |a| = g, as the vehicle mode does, almost never passes while walking, so pitch / roll had to be integrated from the gyro alone and drifted by up to 15 deg).
+    """
     from scipy.signal import lfilter
 
     al = 1.0 / (tau_s * rate_hz + 1.0)

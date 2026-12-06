@@ -2,14 +2,13 @@
 
 All tests are self-contained synthetics; no cache, no GT.
 """
+
 from __future__ import annotations
 
 import re
 from pathlib import Path
 
 import numpy as np
-import pytest
-import torch
 
 from core.descriptors.cycle_mining import (
     CyclePair,
@@ -71,7 +70,12 @@ def test_mining_keeps_all_pairs_on_an_exact_chain():
         assert p.positive_kf == p.anchor_kf + 3
         assert p.delta == 3
     assert {(p.anchor_kf, p.anchor, p.positive) for p in pairs} == {
-        (0, 0, 0), (0, 1, 1), (1, 0, 0), (1, 1, 1), (2, 0, 0), (2, 1, 1)
+        (0, 0, 0),
+        (0, 1, 1),
+        (1, 0, 0),
+        (1, 1, 1),
+        (2, 0, 0),
+        (2, 1, 1),
     }
 
 
@@ -106,12 +110,20 @@ def test_corrupted_chain_relocates_match():
 # ---------------------------------------------------------------------------- 4. hard negatives
 def test_hard_negative_selection_from_a_descriptor_table():
     # 4 keyframes with 4 clusters each.  One positive pair (kf=0 cluster=0 <-> kf=1 cluster=0).
-    pairs = [CyclePair(anchor_kf=0, anchor=0, positive_kf=1, positive=0, delta=1,
-                      anchor_centroid_world=np.array([0.0, 0.0, 0.0]),
-                      cluster_centroids_world_by_kf=[
-                          np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0], [100.0, 0.0, 0.0]]),
-                          np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0], [100.0, 0.0, 0.0]]),
-                      ])]
+    pairs = [
+        CyclePair(
+            anchor_kf=0,
+            anchor=0,
+            positive_kf=1,
+            positive=0,
+            delta=1,
+            anchor_centroid_world=np.array([0.0, 0.0, 0.0]),
+            cluster_centroids_world_by_kf=[
+                np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0], [100.0, 0.0, 0.0]]),
+                np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0], [100.0, 0.0, 0.0]]),
+            ],
+        )
+    ]
     # Descriptors in kf 0 (4 clusters, 2-d, unit-norm).  Anchor is cluster 0.  Set the
     # similarities so the hardest OVERALL non-anchor cluster is a near one (not far), to
     # distinguish the two negative slots:
@@ -122,8 +134,10 @@ def test_hard_negative_selection_from_a_descriptor_table():
     descs = {
         0: np.array([[1.0, 0.0], [0.98, 0.199], [0.6, 0.8], [0.80, 0.600]]),
     }
+
     def descriptors_fn(kf: int, cluster_idx: int) -> np.ndarray:
         return descs[kf][cluster_idx]
+
     ts = add_hard_negatives(pairs, descriptors_fn, far_m=50.0)
     assert ts.neg_same_frame.tolist() == [1]
     assert ts.neg_far.tolist() == [3]
@@ -132,7 +146,9 @@ def test_hard_negative_selection_from_a_descriptor_table():
 # ---------------------------------------------------------------------------- 5. no-GT grep
 def test_no_gt_tokens_in_source():
     """Mirror .github/workflows/no_gt_leakage.yaml: no gt_pose | gt_overlap | ground_truth | GT."""
-    src = (Path(__file__).resolve().parents[1] / "core" / "descriptors" / "cycle_mining.py").read_text()
+    src = (
+        Path(__file__).resolve().parents[1] / "core" / "descriptors" / "cycle_mining.py"
+    ).read_text()
     pattern = re.compile(r"\b(gt_pose|gt_overlap|ground_truth|GT)\b")
     m = pattern.search(src)
     assert m is None, f"forbidden token {m.group(0)!r} in cycle_mining.py at offset {m.start()}"

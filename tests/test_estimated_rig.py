@@ -17,6 +17,8 @@ def test_estimated_rig_fed_the_reference_reproduces_the_reference_rig():
     for t in ts[1:-1:17]:
         a, b = ref.world_radar(t), est.world_radar(t)
         assert np.linalg.norm(a[:3, 3] - b[:3, 3]) < 0.05
-        assert np.degrees(np.arccos(np.clip((np.trace(a[:3, :3].T @ b[:3, :3]) - 1) / 2, -1, 1))) < 0.5
+        assert (
+            np.degrees(np.arccos(np.clip((np.trace(a[:3, :3].T @ b[:3, :3]) - 1) / 2, -1, 1))) < 0.5
+        )
         assert np.allclose(ref.world_cam(t)[:3, 3], est.world_cam(t)[:3, 3], atol=0.05)
     assert est.G(ts[0] - 1.0) is None and est.G(ts[-1] + 1.0) is None

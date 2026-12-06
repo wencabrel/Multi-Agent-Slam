@@ -22,16 +22,23 @@ PERSIST_MIN = 0.4
 
 @dataclass
 class ClusterSet:
-    xy: np.ndarray            # [N, 2] centroids in the session's keyframe frame
-    desc: np.ndarray          # [N, D] L2-normalised descriptors
-    persistence: np.ndarray   # [N] appearance count / K
+    xy: np.ndarray  # [N, 2] centroids in the session's keyframe frame
+    desc: np.ndarray  # [N, D] L2-normalised descriptors
+    persistence: np.ndarray  # [N] appearance count / K
 
 
 def apply(T: np.ndarray, xy: np.ndarray) -> np.ndarray:
     return xy @ T[:2, :2].T + T[:2, 2]
 
 
-def refine_transform(a_xy: np.ndarray, b_xy: np.ndarray, T0: np.ndarray, trim: float = 4.0, iters: int = 20, min_pairs: int = 30) -> np.ndarray:
+def refine_transform(
+    a_xy: np.ndarray,
+    b_xy: np.ndarray,
+    T0: np.ndarray,
+    trim: float = 4.0,
+    iters: int = 20,
+    min_pairs: int = 30,
+) -> np.ndarray:
     """Trimmed point-to-point ICP of centroids a onto b, started at T0 (3x3 homogeneous).  Uses positions only."""
     tree = cKDTree(b_xy)
     T = T0.copy()
@@ -54,7 +61,15 @@ def refine_transform(a_xy: np.ndarray, b_xy: np.ndarray, T0: np.ndarray, trim: f
     return T
 
 
-def match_clusters(a: ClusterSet, b: ClusterSet, T_ab: np.ndarray, tier: str = "A", cos_min: float = COS_MIN, dist_max: float = DIST_MAX_M, persist_min: float = PERSIST_MIN) -> np.ndarray:
+def match_clusters(
+    a: ClusterSet,
+    b: ClusterSet,
+    T_ab: np.ndarray,
+    tier: str = "A",
+    cos_min: float = COS_MIN,
+    dist_max: float = DIST_MAX_M,
+    persist_min: float = PERSIST_MIN,
+) -> np.ndarray:
     """-> [K, 2] (index in a, index in b), one-to-one, greedy by increasing centroid distance.  tier 'B' ignores the descriptors."""
     ia = np.flatnonzero(a.persistence > persist_min)
     ib = np.flatnonzero(b.persistence > persist_min)

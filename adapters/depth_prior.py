@@ -21,17 +21,19 @@ import numpy as np
 
 DEPTH_MODEL = "depth-anything/Depth-Anything-V2-Metric-Outdoor-Large-hf"
 SEG_MODEL = "facebook/mask2former-swin-large-ade-semantic"
-REF_FOCAL_PX = 755.0   # focal length (px, 640 px wide image) the metric depth network behaves as if the camera had; fitted against NTU cp radar ranges
-SATURATION = 0.90      # depth >= 0.9 * max_depth (72 m) is the model's cap, not a measurement
-SKY_DILATE_PX = 5      # sky mask grown by this many pixels before it invalidates depth (tree/sky borders)
+REF_FOCAL_PX = 755.0  # focal length (px, 640 px wide image) the metric depth network behaves as if the camera had; fitted against NTU cp radar ranges
+SATURATION = 0.90  # depth >= 0.9 * max_depth (72 m) is the model's cap, not a measurement
+SKY_DILATE_PX = (
+    5  # sky mask grown by this many pixels before it invalidates depth (tree/sky borders)
+)
 
 
 @dataclass
 class Priors:
-    depth: np.ndarray   # [H, W] float32 metres, clamped to [0, max_depth]
-    valid: np.ndarray   # [H, W] bool: depth is a usable measurement (not sky, not saturated)
-    sky: np.ndarray     # [H, W] bool, un-dilated sky mask
-    road: np.ndarray    # [H, W] bool
+    depth: np.ndarray  # [H, W] float32 metres, clamped to [0, max_depth]
+    valid: np.ndarray  # [H, W] bool: depth is a usable measurement (not sky, not saturated)
+    sky: np.ndarray  # [H, W] bool, un-dilated sky mask
+    road: np.ndarray  # [H, W] bool
     building: np.ndarray
 
 
@@ -44,16 +46,31 @@ def _dilate(mask: np.ndarray, px: int) -> np.ndarray:
     return cv2.dilate(mask.astype(np.uint8), k).astype(bool)
 
 
-def make_valid(depth: np.ndarray, sky: np.ndarray, max_depth: float, saturation: float = SATURATION, sky_dilate_px: int = SKY_DILATE_PX):
+def make_valid(
+    depth: np.ndarray,
+    sky: np.ndarray,
+    max_depth: float,
+    saturation: float = SATURATION,
+    sky_dilate_px: int = SKY_DILATE_PX,
+):
     """depth [H, W] metres (any overshoot allowed), sky [H, W] bool -> (clamped depth, valid mask)."""
     d = np.clip(depth, 0.0, max_depth).astype(np.float32)
     valid = (d < saturation * max_depth) & ~_dilate(sky, sky_dilate_px) & np.isfinite(depth)
     return d, valid
 
 
-def anchor_scale(depth: np.ndarray, valid: np.ndarray, uv: np.ndarray, z: np.ndarray, min_points: int = 300, max_range: float = 60.0, bounds=(0.3, 3.0)) -> float:
+def anchor_scale(
+    depth: np.ndarray,
+    valid: np.ndarray,
+    uv: np.ndarray,
+    z: np.ndarray,
+    min_points: int = 300,
+    max_range: float = 60.0,
+    bounds=(0.3, 3.0),
+) -> float:
     """per-frame depth scale from radar: median of (radar range along the optical axis) / (image depth) over radar points that project onto valid pixels; 1.0 if fewer than min_points
-    (fall back to the global focal scale).  uv [N, 2] integer pixel coordinates (inside the image), z [N] metres."""
+    (fall back to the global focal scale).  uv [N, 2] integer pixel coordinates (inside the image), z [N] metres.
+    """
     ok = valid[uv[:, 1], uv[:, 0]] & (z < max_range) & (z > 3.0)
     if ok.sum() < min_points:
         return 1.0
@@ -65,11 +82,17 @@ class ImagePriors:
         """focal_px: the camera's focal length in pixels at the image resolution used (fx); None = no focal correction (depth in the network's own scale)."""
         import torch
         import transformers
-        from transformers import AutoImageProcessor, AutoModelForDepthEstimation, Mask2FormerForUniversalSegmentation
+        from transformers import (
+            AutoImageProcessor,
+            AutoModelForDepthEstimation,
+            Mask2FormerForUniversalSegmentation,
+        )
 
         major, minor = (int(x) for x in transformers.__version__.split(".")[:2])
         if (major, minor) < (4, 46):
-            raise RuntimeError(f"transformers {transformers.__version__}: the metric depth head needs >= 4.46 (4.44 gives silently wrong depth)")
+            raise RuntimeError(
+                f"transformers {transformers.__version__}: the metric depth head needs >= 4.46 (4.44 gives silently wrong depth)"
+            )
         self.torch, self.device = torch, device
         self.scale = 1.0 if focal_px is None else float(focal_px) / REF_FOCAL_PX
         self.pd = AutoImageProcessor.from_pretrained(DEPTH_MODEL)
@@ -88,12 +111,35 @@ class ImagePriors:
         W, H = im.size
         torch = self.torch
         with torch.no_grad():
-            d = self.md(pixel_values=self.pd(images=im, return_tensors="pt")["pixel_values"].to(self.device)).predicted_depth
-            d = torch.nn.functional.interpolate(d[:, None], size=(H, W), mode="bilinear", align_corners=False)[0, 0].cpu().numpy()
+            d = self.md(
+                pixel_values=self.pd(images=im, return_tensors="pt")["pixel_values"].to(self.device)
+            ).predicted_depth
+            d = (
+                torch.nn.functional.interpolate(
+                    d[:, None], size=(H, W), mode="bilinear", align_corners=False
+                )[0, 0]
+                .cpu()
+                .numpy()
+            )
             xs = self.ps(images=im, return_tensors="pt")
-            o = self.ms(pixel_values=xs["pixel_values"].to(self.device), pixel_mask=xs["pixel_mask"].to(self.device))
-            seg = self.ps.post_process_semantic_segmentation(o, target_sizes=[(H, W)])[0].cpu().numpy()
+            o = self.ms(
+                pixel_values=xs["pixel_values"].to(self.device),
+                pixel_mask=xs["pixel_mask"].to(self.device),
+            )
+            seg = (
+                self.ps.post_process_semantic_segmentation(o, target_sizes=[(H, W)])[0]
+                .cpu()
+                .numpy()
+            )
         sky = seg == self.sky_id
-        depth, valid = make_valid(d, sky, self.max_depth)      # validity from the network's own scale (its cap is in its own units)
+        depth, valid = make_valid(
+            d, sky, self.max_depth
+        )  # validity from the network's own scale (its cap is in its own units)
         depth = (depth * self.scale).astype(np.float32)
-        return Priors(depth=depth, valid=valid, sky=sky, road=seg == self.road_id, building=seg == self.building_id)
+        return Priors(
+            depth=depth,
+            valid=valid,
+            sky=sky,
+            road=seg == self.road_id,
+            building=seg == self.building_id,
+        )

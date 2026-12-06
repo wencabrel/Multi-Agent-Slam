@@ -21,7 +21,7 @@ from core.consensus.trajectory_pgo import relative
 from core.descriptors.place_recognition import verify_bev
 from core.fusion.cluster_matching import refine_transform
 
-OFFSETS = (-3, -2, -1, 0, 1, 2, 3)     # window = keyframes i + STEP * o
+OFFSETS = (-3, -2, -1, 0, 1, 2, 3)  # window = keyframes i + STEP * o
 STEP = 5
 K_CAND, N_BEST, AGREE_M = 30, 5, 10.0
 ODO_SIGMA, INTER_SIGMA = (0.141, np.radians(0.578)), (1.39, np.radians(0.91))
@@ -36,25 +36,53 @@ def ring_descriptor(w: np.ndarray, n: int = 10, width: float = 10.0) -> np.ndarr
 def carry(xy_j: np.ndarray, pose_j: np.ndarray, pose_i: np.ndarray) -> np.ndarray:
     """positions given in keyframe j's frame -> keyframe i's frame (SE(2) poses in a common odometry frame)."""
     cj, sj = np.cos(pose_j[2]), np.sin(pose_j[2])
-    w = np.stack([cj * xy_j[:, 0] - sj * xy_j[:, 1] + pose_j[0], sj * xy_j[:, 0] + cj * xy_j[:, 1] + pose_j[1]], 1)
+    w = np.stack(
+        [
+            cj * xy_j[:, 0] - sj * xy_j[:, 1] + pose_j[0],
+            sj * xy_j[:, 0] + cj * xy_j[:, 1] + pose_j[1],
+        ],
+        1,
+    )
     ci, si = np.cos(pose_i[2]), np.sin(pose_i[2])
     d = w - pose_i[:2]
     return np.stack([ci * d[:, 0] + si * d[:, 1], -si * d[:, 0] + ci * d[:, 1]], 1)
 
 
 class SessionNode:
-    def __init__(self, session_id: int, poses: np.ndarray, xy_sets: list, budget: int = 64, device: str = "cpu", contrast_min: float = 3.0, agree_min: int = 4, seed: int = 0, k_cand: int = K_CAND):
+    def __init__(
+        self,
+        session_id: int,
+        poses: np.ndarray,
+        xy_sets: list,
+        budget: int = 64,
+        device: str = "cpu",
+        contrast_min: float = 3.0,
+        agree_min: int = 4,
+        seed: int = 0,
+        k_cand: int = K_CAND,
+    ):
         self.sid, self.poses, self.device = session_id, np.asarray(poses, float), device
         rng = np.random.default_rng(seed)
-        self.xy = [x[rng.permutation(len(x))] for x in xy_sets]       # shuffled once: a smaller budget takes a prefix
-        self.M, self.contrast_min, self.agree_min, self.k_cand = budget, contrast_min, agree_min, k_cand
-        self.remote: dict = {}                                       # session -> {kf: (pose, ring, xy)}
+        self.xy = [
+            x[rng.permutation(len(x))] for x in xy_sets
+        ]  # shuffled once: a smaller budget takes a prefix
+        self.M, self.contrast_min, self.agree_min, self.k_cand = (
+            budget,
+            contrast_min,
+            agree_min,
+            k_cand,
+        )
+        self.remote: dict = {}  # session -> {kf: (pose, ring, xy)}
         self.sent_bytes = 0
         self._own_win = None
 
     # ---- sending
     def window_own(self, i: int) -> np.ndarray:
-        w = [carry(self.xy[j][: self.M], self.poses[j], self.poses[i]) for o in OFFSETS if 0 <= (j := i + STEP * o) < len(self.xy)]
+        w = [
+            carry(self.xy[j][: self.M], self.poses[j], self.poses[i])
+            for o in OFFSETS
+            if 0 <= (j := i + STEP * o) < len(self.xy)
+        ]
         return np.concatenate(w) if w else np.zeros((0, 2))
 
     def broadcast(self, kf: int) -> bytes:
@@ -96,7 +124,14 @@ class SessionNode:
             s, T = verify_bev(wq, W[k], device=self.device)
             t3 = np.array([T[0, 2], T[1, 2], 0.0])
             c, sn = np.cos(self.poses[k][2]), np.sin(self.poses[k][2])
-            res.append((s, self.poses[k][:2] + np.array([c * t3[0] - sn * t3[1], sn * t3[0] + c * t3[1]]), int(k), T))
+            res.append(
+                (
+                    s,
+                    self.poses[k][:2] + np.array([c * t3[0] - sn * t3[1], sn * t3[0] + c * t3[1]]),
+                    int(k),
+                    T,
+                )
+            )
         sc = np.array([r[0] for r in res])
         res.sort(key=lambda r: -r[0])
         s, w, k, T = res[0]
@@ -113,7 +148,8 @@ class SessionNode:
 
 def fuse_sessions(poses: list, edges: list, spacing: int = 50):
     """consolidation: poses [n_s, 3] per session (own odometry frames); edges = EDGE messages (bytes) -> fused poses per session (common frame), kept-edge mask.
-    The robust drift-field fusion (GNC-TLS + field prior) with the single inter-session sigma and the odometry sigma."""
+    The robust drift-field fusion (GNC-TLS + field prior) with the single inter-session sigma and the odometry sigma.
+    """
     E = []
     for m in edges:
         o, ok, t, tk, z = unpack_edge(m)

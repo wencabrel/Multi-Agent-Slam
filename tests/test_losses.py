@@ -244,7 +244,9 @@ def test_gradient_flow_to_pose_and_features():
     inp = _inputs(p, q, c, c, R=R, t=t, f_src=f_s)
     out = L.compute_losses(inp)
     for name in ("cd", "co", "fc"):
-        gt, gy = torch.autograd.grad(getattr(out, name), (t, yaw), retain_graph=True, allow_unused=True)
+        gt, gy = torch.autograd.grad(
+            getattr(out, name), (t, yaw), retain_graph=True, allow_unused=True
+        )
         assert (gt is not None and gt.abs().sum() > 0) or name == "fc", name
     gf = torch.autograd.grad(out.fc, f_s, retain_graph=True)[0]
     assert gf.abs().sum() > 0

@@ -14,12 +14,17 @@ import numpy as np
 J = np.array([[0.0, -1.0], [1.0, 0.0]])
 
 
-def pose_sigma_from_anchors(n_kf: int, anchors: np.ndarray, odo_sigma: tuple, anchor_sigma: tuple) -> tuple:
+def pose_sigma_from_anchors(
+    n_kf: int, anchors: np.ndarray, odo_sigma: tuple, anchor_sigma: tuple
+) -> tuple:
     """odo_sigma = (m, rad) per keyframe step, anchor_sigma = (m, rad) of a constrained keyframe  ->  (s_p [n_kf], s_h [n_kf]).
-    The random walk is counted from the nearest anchor on either side (the constraint pins the pose; the drift grows with the number of steps from it)."""
+    The random walk is counted from the nearest anchor on either side (the constraint pins the pose; the drift grows with the number of steps from it).
+    """
     idx = np.arange(n_kf)
     steps = np.abs(idx[:, None] - np.asarray(anchors)[None]).min(1) if len(anchors) else idx
-    return np.sqrt(anchor_sigma[0] ** 2 + odo_sigma[0] ** 2 * steps), np.sqrt(anchor_sigma[1] ** 2 + odo_sigma[1] ** 2 * steps)
+    return np.sqrt(anchor_sigma[0] ** 2 + odo_sigma[0] ** 2 * steps), np.sqrt(
+        anchor_sigma[1] ** 2 + odo_sigma[1] ** 2 * steps
+    )
 
 
 def lever_arm_covariance(s_p: float, s_h: float, lever_xy: np.ndarray) -> np.ndarray:
@@ -31,4 +36,4 @@ def fuse_information(xs: list, covs: list):
     """information-form fusion of Gaussians (x_i, S_i): returns (x, S) with S^-1 = sum S_i^-1, x = S sum S_i^-1 x_i"""
     L = [np.linalg.inv(c) for c in covs]
     S = np.linalg.inv(sum(L))
-    return S @ sum(l @ x for l, x in zip(L, xs)), S
+    return S @ sum(li @ x for li, x in zip(L, xs)), S

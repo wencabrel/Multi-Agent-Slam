@@ -43,7 +43,15 @@ class Edge:
     __slots__ = ("pa", "ia", "pb", "ib", "z", "st", "sr")
 
     def __init__(self, pa, ia, pb, ib, z, st, sr):
-        self.pa, self.ia, self.pb, self.ib, self.z, self.st, self.sr = pa, ia, pb, ib, np.asarray(z, float), st, sr
+        self.pa, self.ia, self.pb, self.ib, self.z, self.st, self.sr = (
+            pa,
+            ia,
+            pb,
+            ib,
+            np.asarray(z, float),
+            st,
+            sr,
+        )
 
 
 def _scaled(v, st, sr):
@@ -57,11 +65,31 @@ def objective(poses, odo, inter) -> float:
         for i, j, z, st, sr in edges:
             c += float(np.sum(_scaled(relative(poses[s][i], poses[s][j]) - z, st, sr) ** 2))
     for e in inter:
-        c += float(np.sum(_scaled(relative(poses[e.pa][e.ia], poses[e.pb][e.ib]) - e.z, e.st, e.sr) ** 2))
+        c += float(
+            np.sum(_scaled(relative(poses[e.pa][e.ia], poses[e.pb][e.ib]) - e.z, e.st, e.sr) ** 2)
+        )
     return c
 
 
-def admm(poses, odo, inter, rho=1.0, rho_max=100.0, iters=50, tol=1e-3, fixed=(0, 0), local_nfev=8, adapt=True, grow_iters=0, knot_spacing=None, alpha=1.0, callback=None, gnc_c2=None, gnc_rate=1.4, field_prior=(10.0, 0.01745)):
+def admm(
+    poses,
+    odo,
+    inter,
+    rho=1.0,
+    rho_max=100.0,
+    iters=50,
+    tol=1e-3,
+    fixed=(0, 0),
+    local_nfev=8,
+    adapt=True,
+    grow_iters=0,
+    knot_spacing=None,
+    alpha=1.0,
+    callback=None,
+    gnc_c2=None,
+    gnc_rate=1.4,
+    field_prior=(10.0, 0.01745),
+):
     """poses: list of [n_s, 3] initial per session (a common frame); odo: per-session [(i, j, z, st, sr)]; inter: list of Edge.
     rho grows geometrically from `rho` to `rho_max` over `grow_iters` iterations when grow_iters > 0 (a small penalty lets the agents move into agreement, a large one then
     enforces it; a fixed rho does one or the other: measured); otherwise residual balancing if `adapt`.
@@ -70,7 +98,7 @@ def admm(poses, odo, inter, rho=1.0, rho_max=100.0, iters=50, tol=1e-3, fixed=(0
     rho_init = rho
     X0 = [p.copy() for p in poses]
     X = [p.copy() for p in poses]
-    if knot_spacing:                                                     # unknowns of an agent = the drift-field knots (X = field applied to X0)
+    if knot_spacing:  # unknowns of an agent = the drift-field knots (X = field applied to X0)
         ks = [knot_index(len(p), knot_spacing) for p in poses]
         Ck = [np.zeros((len(k), 3)) for k in ks]
     z = [X[e.pb][e.ib].copy() for e in inter]
@@ -82,14 +110,18 @@ def admm(poses, odo, inter, rho=1.0, rho_max=100.0, iters=50, tol=1e-3, fixed=(0
     hist = []
     # NOTE: gnc_c2 (owner-computed GNC weights inside the ADMM) is unstable with >= 20% wrong edges (diverges): the early iterations cannot tell good edges from wrong ones
     # while the sessions are still far apart.  Use the one-shot edge audit (central_field.optimise_fields(..., return_weights=True)) and run the ADMM on the kept edges.
-    wgt = np.ones(len(inter))                                              # GNC-TLS weights of the inter-session edges; the OWNER agent computes them from its own residual
+    wgt = np.ones(
+        len(inter)
+    )  # GNC-TLS weights of the inter-session edges; the OWNER agent computes them from its own residual
     mu = None
     for it in range(iters):
         # ---- local steps (parallel over agents; each uses the shared z of the previous iteration)
         for s in range(S):
             if knot_spacing:
                 nvar = len(ks[s])
-                free = [k for k in range(nvar) if not (k == 0 and s == fixed[0])]          # gauge: the first knot of the anchor session stays at 0
+                free = [
+                    k for k in range(nvar) if not (k == 0 and s == fixed[0])
+                ]  # gauge: the first knot of the anchor session stays at 0
                 base = Ck[s]
             else:
                 nvar = len(X[s])
@@ -97,19 +129,32 @@ def admm(poses, odo, inter, rho=1.0, rho_max=100.0, iters=50, tol=1e-3, fixed=(0
                 base = X[s]
             idx = {k: n for n, k in enumerate(free)}
             ne = len(owned[s])
-            x0 = np.concatenate([base[free].ravel(), np.concatenate([y[k] for k in owned[s]]) if ne else np.zeros(0)])
+            x0 = np.concatenate(
+                [
+                    base[free].ravel(),
+                    np.concatenate([y[k] for k in owned[s]]) if ne else np.zeros(0),
+                ]
+            )
             nfree = 3 * len(free)
 
             def blocks(node, s=s, idx=idx):
                 if knot_spacing:
-                    j = min(int(np.searchsorted(ks[s], node, side="right") - 1), len(ks[s]) - 2) if len(ks[s]) > 1 else 0
+                    j = (
+                        min(int(np.searchsorted(ks[s], node, side="right") - 1), len(ks[s]) - 2)
+                        if len(ks[s]) > 1
+                        else 0
+                    )
                     return [idx[q] for q in (j, min(j + 1, len(ks[s]) - 1)) if q in idx]
                 return [idx[node]] if node in idx else []
 
             def unpack(x, s=s, base=base, free=free, nfree=nfree):
                 B = base.copy()
                 B[free] = x[:nfree].reshape(-1, 3)
-                return (apply_field(X0[s], ks[s], B) if knot_spacing else B), B, x[nfree:].reshape(-1, 3)
+                return (
+                    (apply_field(X0[s], ks[s], B) if knot_spacing else B),
+                    B,
+                    x[nfree:].reshape(-1, 3),
+                )
 
             def res(x, s=s):
                 P, _B, Y = unpack(x)
@@ -119,12 +164,23 @@ def admm(poses, odo, inter, rho=1.0, rho_max=100.0, iters=50, tol=1e-3, fixed=(0
                 for n, k in enumerate(owned[s]):
                     e = inter[k]
                     out.append(np.sqrt(wgt[k]) * _scaled(relative(P[e.ia], Y[n]) - e.z, e.st, e.sr))
-                    out.append(np.sqrt(rho) * _scaled(se2_log(relative(z[k], Y[n])) + ua[k], e.st, e.sr))
+                    out.append(
+                        np.sqrt(rho) * _scaled(se2_log(relative(z[k], Y[n])) + ua[k], e.st, e.sr)
+                    )
                 for k in right[s]:
                     e = inter[k]
-                    out.append(np.sqrt(rho) * _scaled(se2_log(relative(z[k], P[e.ib])) + ub[k], e.st, e.sr))
-                if knot_spacing and field_prior:                          # weak prior on the field increments (bounds the drift rate, removes the unobservable slow global rotation)
-                    out.append((np.diff(_B, axis=0) / np.array([field_prior[0], field_prior[0], field_prior[1]])).ravel())
+                    out.append(
+                        np.sqrt(rho) * _scaled(se2_log(relative(z[k], P[e.ib])) + ub[k], e.st, e.sr)
+                    )
+                if (
+                    knot_spacing and field_prior
+                ):  # weak prior on the field increments (bounds the drift rate, removes the unobservable slow global rotation)
+                    out.append(
+                        (
+                            np.diff(_B, axis=0)
+                            / np.array([field_prior[0], field_prior[0], field_prior[1]])
+                        ).ravel()
+                    )
                 return np.concatenate(out)
 
             r0 = len(odo[s]) + 2 * ne + len(right[s])
@@ -162,23 +218,38 @@ def admm(poses, odo, inter, rho=1.0, rho_max=100.0, iters=50, tol=1e-3, fixed=(0
                 Ck[s] = B
             for n, k in enumerate(owned[s]):
                 y[k] = Y[n]
-        if gnc_c2:                                                          # owners update the GNC weights of their edges from their own (unweighted) residual
-            e2 = np.array([float(np.sum(_scaled(relative(X[e.pa][e.ia], z[k]) - e.z, e.st, e.sr) ** 2)) for k, e in enumerate(inter)])   # against the SHARED consensus pose z, not the free local copy y (which just moves to satisfy a wrong edge)
+        if (
+            gnc_c2
+        ):  # owners update the GNC weights of their edges from their own (unweighted) residual
+            e2 = np.array(
+                [
+                    float(np.sum(_scaled(relative(X[e.pa][e.ia], z[k]) - e.z, e.st, e.sr) ** 2))
+                    for k, e in enumerate(inter)
+                ]
+            )  # against the SHARED consensus pose z, not the free local copy y (which just moves to satisfy a wrong edge)
             if mu is None and len(e2) and 2 * e2.max() > gnc_c2:
                 mu = gnc_c2 / (2 * e2.max() - gnc_c2)
             if mu is not None:
                 lo, hi = mu / (mu + 1) * gnc_c2, (mu + 1) / mu * gnc_c2
-                wgt = np.where(e2 <= lo, 1.0, np.where(e2 >= hi, 0.0, np.sqrt(gnc_c2 * mu * (mu + 1) / np.maximum(e2, 1e-12)) - mu))
+                wgt = np.where(
+                    e2 <= lo,
+                    1.0,
+                    np.where(
+                        e2 >= hi, 0.0, np.sqrt(gnc_c2 * mu * (mu + 1) / np.maximum(e2, 1e-12)) - mu
+                    ),
+                )
                 mu = min(mu * gnc_rate, 1e6)
         # ---- consensus + dual steps
         z_old = [p.copy() for p in z]
         prim, dual, dz = 0.0, 0.0, 0.0
         pm = []
-        rn, sn = [], []                                                     # sigma-normalised primal / dual residuals for the penalty balancing
+        rn, sn = [], []  # sigma-normalised primal / dual residuals for the penalty balancing
         for k, e in enumerate(inter):
             xq = X[e.pb][e.ib]
             ya, xb = y[k], xq
-            if alpha != 1.0:                                                # over-relaxation along the geodesic from the previous consensus pose (Boyd et al. 3.4.3)
+            if (
+                alpha != 1.0
+            ):  # over-relaxation along the geodesic from the previous consensus pose (Boyd et al. 3.4.3)
                 ya = compose(z_old[k], se2_exp(alpha * se2_log(relative(z_old[k], y[k]))))
                 xb = compose(z_old[k], se2_exp(alpha * se2_log(relative(z_old[k], xq))))
             pa_ = compose(ya, se2_exp(ua[k]))
@@ -193,11 +264,23 @@ def admm(poses, odo, inter, rho=1.0, rho_max=100.0, iters=50, tol=1e-3, fixed=(0
             dual = max(dual, rho * float(np.hypot(*se2_log(relative(z_old[k], z[k]))[:2])))
             rn.append(np.sum(_scaled(se2_log(relative(y[k], X[e.pb][e.ib])), e.st, e.sr) ** 2))
             sn.append(np.sum(_scaled(se2_log(relative(z_old[k], z[k])), e.st, e.sr) ** 2))
-        by = 2 * 3 * 4 * len(inter)                                         # y_e and x_q (3 float32) per edge, per iteration
-        hist.append(dict(primal_m=prim, primal_rms_m=float(np.sqrt(np.mean(np.square(pm)))) if pm else 0.0, primal_median_m=float(np.median(pm)) if pm else 0.0, dual=dual, dz_m=dz, rho=rho, bytes=by))
+        by = 2 * 3 * 4 * len(inter)  # y_e and x_q (3 float32) per edge, per iteration
+        hist.append(
+            dict(
+                primal_m=prim,
+                primal_rms_m=float(np.sqrt(np.mean(np.square(pm)))) if pm else 0.0,
+                primal_median_m=float(np.median(pm)) if pm else 0.0,
+                dual=dual,
+                dz_m=dz,
+                rho=rho,
+                bytes=by,
+            )
+        )
         if callback is not None:
             callback(it + 1, X, hist)
-        if prim < tol and dz < tol and it > 0:                              # both: the agents agree AND the consensus variable has stopped moving
+        if (
+            prim < tol and dz < tol and it > 0
+        ):  # both: the agents agree AND the consensus variable has stopped moving
             break
         if grow_iters > 0 and it < iters - 1:
             f = min((rho_max / rho_init) ** (1.0 / grow_iters), rho_max / rho)
@@ -206,7 +289,9 @@ def admm(poses, odo, inter, rho=1.0, rho_max=100.0, iters=50, tol=1e-3, fixed=(0
                 ua = [u / f for u in ua]
                 ub = [u / f for u in ub]
         elif adapt and it < iters - 1:
-            r_n, s_n = float(np.sqrt(np.mean(rn))), rho * float(np.sqrt(np.mean(sn)))        # Boyd et al. 3.4.1: grow rho if r > mu s, shrink if s > mu r
+            r_n, s_n = float(np.sqrt(np.mean(rn))), rho * float(
+                np.sqrt(np.mean(sn))
+            )  # Boyd et al. 3.4.1: grow rho if r > mu s, shrink if s > mu r
             f = 1.0
             if r_n > 10 * s_n and rho < rho_max:
                 f = 2.0

@@ -23,8 +23,21 @@ def estimate(poses, odo, inter_edges, spacing, sig0, iters=15, tol=1e-3):
     hist = []
     for it in range(iters):
         odo_s = [[(i, j, z, sig["odo"][0], sig["odo"][1]) for (i, j, z, *_r) in o] for o in odo]
-        inter = [Edge(pa, ia, pb, ib, z, sig[c][0], sig[c][1]) for (pa, ia, pb, ib, z), c in zip(inter_edges, cls)]
-        P, r, J = optimise_fields(poses, odo_s, inter, spacing, return_info=True, gnc_c2=None, schedule=None, field_prior=None, placement_prior=None)
+        inter = [
+            Edge(pa, ia, pb, ib, z, sig[c][0], sig[c][1])
+            for (pa, ia, pb, ib, z), c in zip(inter_edges, cls)
+        ]
+        P, r, J = optimise_fields(
+            poses,
+            odo_s,
+            inter,
+            spacing,
+            return_info=True,
+            gnc_c2=None,
+            schedule=None,
+            field_prior=None,
+            placement_prior=None,
+        )
         nodo = sum(len(o) for o in odo)
         # classes of the residual triples
         lab = ["odo"] * nodo + cls
@@ -46,9 +59,28 @@ def estimate(poses, odo, inter_edges, spacing, sig0, iters=15, tol=1e-3):
                 sig[c][0] *= st
                 sig[c][1] *= sr
                 change = max(change, abs(np.log(st)), abs(np.log(sr)))
-        hist.append({k: (round(v[0], 4), round(float(np.degrees(v[1])), 4)) for k, v in sig.items()} | {"max_log_scale": round(float(change), 4)})
+        hist.append(
+            {k: (round(v[0], 4), round(float(np.degrees(v[1])), 4)) for k, v in sig.items()}
+            | {"max_log_scale": round(float(change), 4)}
+        )
         if change < tol:
             break
     odo_s = [[(i, j, z, sig["odo"][0], sig["odo"][1]) for (i, j, z, *_r) in o] for o in odo]
-    inter = [Edge(pa, ia, pb, ib, z, sig[c][0], sig[c][1]) for (pa, ia, pb, ib, z), c in zip(inter_edges, cls)]
-    return sig, optimise_fields(poses, odo_s, inter, spacing, gnc_c2=None, schedule=None, field_prior=None, placement_prior=None), hist
+    inter = [
+        Edge(pa, ia, pb, ib, z, sig[c][0], sig[c][1])
+        for (pa, ia, pb, ib, z), c in zip(inter_edges, cls)
+    ]
+    return (
+        sig,
+        optimise_fields(
+            poses,
+            odo_s,
+            inter,
+            spacing,
+            gnc_c2=None,
+            schedule=None,
+            field_prior=None,
+            placement_prior=None,
+        ),
+        hist,
+    )

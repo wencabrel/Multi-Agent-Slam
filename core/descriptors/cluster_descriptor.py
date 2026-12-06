@@ -13,7 +13,6 @@ Shape: `256 -> LayerNorm -> Linear 256 -> ReLU -> Linear 128 -> L2-normalise` (A
 
 from __future__ import annotations
 
-import torch
 from torch import Tensor, nn
 
 IN_DIM = 256
@@ -29,7 +28,9 @@ class ClusterDescriptor(nn.Module):
     The head is dimension-preserving in batch and cluster axes: accepts any leading shape.
     """
 
-    def __init__(self, in_dim: int = IN_DIM, hidden_dim: int = HIDDEN_DIM, out_dim: int = OUT_DIM) -> None:
+    def __init__(
+        self, in_dim: int = IN_DIM, hidden_dim: int = HIDDEN_DIM, out_dim: int = OUT_DIM
+    ) -> None:
         super().__init__()
         if in_dim != IN_DIM:
             raise ValueError(f"in_dim must be {IN_DIM} (Phase 2 encoder feature_dim); got {in_dim}")

@@ -24,11 +24,18 @@ def relative(pi: np.ndarray, pj: np.ndarray) -> np.ndarray:
     return np.array([c * d[0] + s * d[1], -s * d[0] + c * d[1], wrap(pj[2] - pi[2])])
 
 
-def optimise(poses: np.ndarray, edges: list, fixed: int = 0, schedule: tuple = (30.0, 10.0, 3.0), max_nfev: int = 100) -> np.ndarray:
+def optimise(
+    poses: np.ndarray,
+    edges: list,
+    fixed: int = 0,
+    schedule: tuple = (30.0, 10.0, 3.0),
+    max_nfev: int = 100,
+) -> np.ndarray:
     """poses [N, 3] initial; edges [(i, j, z[3], sigma_t, sigma_r)] -> optimised poses [N, 3].
 
     Huber loss in units of sigma, solved with a decreasing scale (graduated): a flat 1-sigma Huber stalls when the sessions start several sigma apart
-    (measured: constraint residual 7.4 m -> 6.4 m), a wide scale first lets the graph move, a narrow one last keeps gross outliers linear."""
+    (measured: constraint residual 7.4 m -> 6.4 m), a wide scale first lets the graph move, a narrow one last keeps gross outliers linear.
+    """
     n = len(poses)
     free = np.array([k for k in range(n) if k != fixed])
     idx = -np.ones(n, int)
@@ -54,7 +61,15 @@ def optimise(poses: np.ndarray, edges: list, fixed: int = 0, schedule: tuple = (
                 S[3 * e : 3 * e + 3, 3 * idx[k] : 3 * idx[k] + 3] = 1
     x = poses[free].ravel()
     for scale in schedule:
-        x = least_squares(residual, x, jac_sparsity=S, loss="huber", f_scale=scale, max_nfev=max_nfev, x_scale="jac").x
+        x = least_squares(
+            residual,
+            x,
+            jac_sparsity=S,
+            loss="huber",
+            f_scale=scale,
+            max_nfev=max_nfev,
+            x_scale="jac",
+        ).x
     return full(x)
 
 
@@ -66,7 +81,8 @@ def compose(a: np.ndarray, b: np.ndarray) -> np.ndarray:
 
 def align_session(poses: np.ndarray, rows: slice, i: int, j: int, z: np.ndarray) -> np.ndarray:
     """Move the poses in `rows` (one session, its own odometry frame) rigidly so that pose j (inside rows) lands where the inter-session edge
-    (i, j, z) says: pose_j = pose_i composed with z.  Gives the robust solver a start inside its basin."""
+    (i, j, z) says: pose_j = pose_i composed with z.  Gives the robust solver a start inside its basin.
+    """
     P = poses.copy()
     target = compose(P[i], z)
     dth = wrap(target[2] - P[j][2])

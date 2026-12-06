@@ -10,9 +10,17 @@ from __future__ import annotations
 import numpy as np
 
 
-def fit_plane_ransac(P: np.ndarray, iters: int = 200, tol: float = 0.15, up=(0.0, 0.0, 1.0), max_tilt_deg: float = 25.0, rng=None):
+def fit_plane_ransac(
+    P: np.ndarray,
+    iters: int = 200,
+    tol: float = 0.15,
+    up=(0.0, 0.0, 1.0),
+    max_tilt_deg: float = 25.0,
+    rng=None,
+):
     """plane n . p + d = 0 (n unit, pointing up) from an iterative RANSAC with a normal prior: hypotheses whose normal tilts more than max_tilt_deg from `up` are rejected (the paper removes
-    nearby outliers and refits until the normal is vertical; the tilt gate does the same in one pass), refit by least squares on the inliers.  None if no valid plane."""
+    nearby outliers and refits until the normal is vertical; the tilt gate does the same in one pass), refit by least squares on the inliers.  None if no valid plane.
+    """
     rng = np.random.default_rng(0) if rng is None else rng
     up = np.asarray(up, float)
     if len(P) < 30:
@@ -54,16 +62,25 @@ def rodrigues(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     return np.eye(3) + K + K @ K * ((1 - a @ b) / s2)
 
 
-def align_ground(virtual: np.ndarray, plane_virtual, plane_radar, max_shift: float = 1.0, max_tilt_deg: float = 10.0):
+def align_ground(
+    virtual: np.ndarray,
+    plane_virtual,
+    plane_radar,
+    max_shift: float = 1.0,
+    max_tilt_deg: float = 10.0,
+):
     """move the virtual ground points so that their plane coincides with the radar ground plane: rotate the normal onto the radar normal about the virtual plane's foot point nearest the points'
-    centroid, then translate along the normal.  The correction is bounded (max_shift m, max_tilt_deg) - a wrong radar plane must not move the ground far.  -> aligned points, (tilt deg, shift m)."""
+    centroid, then translate along the normal.  The correction is bounded (max_shift m, max_tilt_deg) - a wrong radar plane must not move the ground far.  -> aligned points, (tilt deg, shift m).
+    """
     na, da = plane_virtual
     nb, db = plane_radar
     R = rodrigues(na, nb)
     tilt = np.degrees(np.arccos(np.clip(na @ nb, -1, 1)))
     c = virtual.mean(0)
     Q = (virtual - c) @ R.T + c
-    shift = -(nb @ Q.mean(0) + db)                               # distance from the rotated cloud's centroid to the radar plane, along the radar normal
+    shift = -(
+        nb @ Q.mean(0) + db
+    )  # distance from the rotated cloud's centroid to the radar plane, along the radar normal
     if abs(shift) > max_shift or tilt > max_tilt_deg:
         return virtual, (tilt, 0.0)
     return Q + shift * nb, (tilt, shift)

@@ -3,7 +3,11 @@ from pathlib import Path
 
 import numpy as np
 
-_s = importlib.util.spec_from_file_location("bate", Path(__file__).resolve().parents[1] / "experiments/phase7/heading_selection/scripts/bootstrap_ate.py")
+_s = importlib.util.spec_from_file_location(
+    "bate",
+    Path(__file__).resolve().parents[1]
+    / "experiments/phase7/heading_selection/scripts/bootstrap_ate.py",
+)
 bate = importlib.util.module_from_spec(_s)
 _s.loader.exec_module(bate)
 

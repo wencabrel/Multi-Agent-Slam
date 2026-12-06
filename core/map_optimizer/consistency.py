@@ -18,21 +18,40 @@ import torch
 
 
 @torch.no_grad()
-def consistent_mask(depth: torch.Tensor, valid: torch.Tensor, world_cam: torch.Tensor, K, stride: int = 4, window: int = 4, rel_tol: float = 0.08, min_agree: int = 2, min_seen: int = 2):
+def consistent_mask(
+    depth: torch.Tensor,
+    valid: torch.Tensor,
+    world_cam: torch.Tensor,
+    K,
+    stride: int = 4,
+    window: int = 4,
+    rel_tol: float = 0.08,
+    min_agree: int = 2,
+    min_seen: int = 2,
+):
     """depth [N, H, W] metres, valid [N, H, W] bool, world_cam [N, 4, 4] (world <- camera, OpenCV), K 3x3 -> (keep [N, H/stride, W/stride] bool over the strided pixel grid, stats dict)."""
     N, H, W = depth.shape
     dev = depth.device
     fx, fy, cx, cy = float(K[0, 0]), float(K[1, 1]), float(K[0, 2]), float(K[1, 2])
-    vs, us = torch.meshgrid(torch.arange(0, H, stride, device=dev), torch.arange(0, W, stride, device=dev), indexing="ij")
+    vs, us = torch.meshgrid(
+        torch.arange(0, H, stride, device=dev),
+        torch.arange(0, W, stride, device=dev),
+        indexing="ij",
+    )
     gh, gw = vs.shape
-    ray = torch.stack([(us.float() - cx) / fx, (vs.float() - cy) / fy, torch.ones_like(us, dtype=torch.float32)], -1).reshape(-1, 3)      # [M, 3]
-    d_s = depth[:, vs, us].reshape(N, -1)                                                                                            # [N, M]
+    ray = torch.stack(
+        [(us.float() - cx) / fx, (vs.float() - cy) / fy, torch.ones_like(us, dtype=torch.float32)],
+        -1,
+    ).reshape(
+        -1, 3
+    )  # [M, 3]
+    d_s = depth[:, vs, us].reshape(N, -1)  # [N, M]
     v_s = valid[:, vs, us].reshape(N, -1)
     R, t = world_cam[:, :3, :3].float(), world_cam[:, :3, 3].float()
     agree = torch.zeros(N, d_s.shape[1], dtype=torch.int32, device=dev)
     seen = torch.zeros_like(agree)
     for i in range(N):
-        Xw = (R[i] @ (ray * d_s[i][:, None]).T).T + t[i]                                                                              # [M, 3] in the world
+        Xw = (R[i] @ (ray * d_s[i][:, None]).T).T + t[i]  # [M, 3] in the world
         for j in range(max(0, i - window), min(N, i + window + 1)):
             if j == i:
                 continue
@@ -47,6 +66,10 @@ def consistent_mask(depth: torch.Tensor, valid: torch.Tensor, world_cam: torch.T
             seen[i] += vj.int()
             agree[i] += (vj & ((dj - z).abs() <= rel_tol * z)).int()
     keep = v_s & ((agree >= min_agree) | (seen < min_seen))
-    stats = {"valid": float(v_s.float().mean()), "kept_of_valid": float((keep.float().sum() / v_s.float().sum().clamp_min(1)).item()), "median_seen": float(seen[v_s].float().median()) if v_s.any() else 0.0,
-             "median_agree": float(agree[v_s].float().median()) if v_s.any() else 0.0}
+    stats = {
+        "valid": float(v_s.float().mean()),
+        "kept_of_valid": float((keep.float().sum() / v_s.float().sum().clamp_min(1)).item()),
+        "median_seen": float(seen[v_s].float().median()) if v_s.any() else 0.0,
+        "median_agree": float(agree[v_s].float().median()) if v_s.any() else 0.0,
+    }
     return keep.reshape(N, gh, gw), stats

@@ -99,7 +99,8 @@ def test_f8_matches_f2_on_exact_scene_and_rejects_decoy():
 
 def test_f8_absorbs_anchor_rotation_error_that_breaks_f6():
     """A 3 deg error in the anchor's registered rotation moves a 60 m-away prediction by ~3 m with
-    lever arm; with a 1.5 m tolerance F6 rejects the true terms, F8's per-hop delta recovers them."""
+    lever arm; with a 1.5 m tolerance F6 rejects the true terms, F8's per-hop delta recovers them.
+    """
     oq, od, rot_deg, shift = _scene()
     n = len(oq["xy"])
     true_c = {q: n - 1 - q for q in range(n)}
@@ -193,11 +194,12 @@ def test_f12_pool0_equals_f11():
 
 def test_f12_pool_recovers_query_whose_shortlist_misses_the_true_place():
     oq, od, rot_deg, shift, score, true_c = _f12_scene(seed=1)
-    n = len(oq["xy"])
     q = 6
     for c in range(true_c[q] - 1, true_c[q] + 2):  # true place drops out of q's top-3 shortlist
         score[q, c] = 0.05
-    f11 = f2.f2_scores(score, rot_deg, shift, oq, od, topk=3, w=2, step=3, symmetric=True, delta=True)
+    f11 = f2.f2_scores(
+        score, rot_deg, shift, oq, od, topk=3, w=2, step=3, symmetric=True, delta=True
+    )
     f12 = f2.f12_scores(score, rot_deg, shift, oq, od, pool=1, topk=3, w=2, step=3)
     assert np.argmax(f11[q]) != true_c[q]
     assert np.argmax(f12[q]) == true_c[q]  # neighbour q+-1's correct anchor, transported to q

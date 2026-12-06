@@ -25,14 +25,17 @@ def _exp(v: np.ndarray) -> np.ndarray:
     return np.stack([a * v[:, 0] - b * v[:, 1], b * v[:, 0] + a * v[:, 1], th], 1)
 
 
-def apply_field(x0: np.ndarray, knots: np.ndarray, c: np.ndarray, local: bool = False) -> np.ndarray:
+def apply_field(
+    x0: np.ndarray, knots: np.ndarray, c: np.ndarray, local: bool = False
+) -> np.ndarray:
     """x0 [N, 3] initial poses, knots [K] indices, c [K, 3] tangent corrections -> corrected poses [N, 3].
 
     local=False (Phase 6 form): X(k) = exp(c(k)) o X0(k), the correction rotates about the WORLD ORIGIN, so a heading change between two knots moves every keyframe in between by
     (heading change) x (its distance from the origin): an arbitrary point (the first session's start).  Measured 2026-12-04 on the Phase 6.5 field-of-view pair (library, path up to ~300 m from the
     origin): the field moved keyframes 2.8-6.8 m while the two sessions disagreed by 2.8 m rms, and the map F-score fell.
     local=True: X(k) = (x0(k) + t(k), theta0(k) + theta(k)): the heading turns about the keyframe itself and the translation is added, so the distortion an odometry edge sees depends on the step length
-    (about 10 m), not on where the origin happens to be.  A constant c is then not a rigid motion of the session (the rigid part is the placement's job)."""
+    (about 10 m), not on where the origin happens to be.  A constant c is then not a rigid motion of the session (the rigid part is the placement's job).
+    """
     n = len(x0)
     i = np.arange(n)
     t = np.stack([np.interp(i, knots, c[:, d]) for d in range(3)], 1)

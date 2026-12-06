@@ -11,11 +11,11 @@ from core.consensus.riemannian_admm import Edge
 
 def _sessions(N=40, yaw_offset_deg=5.0):
     xs = np.linspace(0, 20, N)
-    A = np.stack([xs, np.zeros(N), np.zeros(N)], 1)                                              # straight along x
+    A = np.stack([xs, np.zeros(N), np.zeros(N)], 1)  # straight along x
     yaw = np.radians(yaw_offset_deg)
     Rz = np.array([[np.cos(yaw), -np.sin(yaw)], [np.sin(yaw), np.cos(yaw)]])
     B = np.zeros_like(A)
-    B[:, :2] = A[:, :2] @ Rz.T + np.array([2.0, 1.5])                                             # offset
+    B[:, :2] = A[:, :2] @ Rz.T + np.array([2.0, 1.5])  # offset
     B[:, 2] = yaw
     return A, B
 
@@ -33,11 +33,13 @@ def test_rotation_only_edges_from_images_fix_the_cross_session_yaw():
     # radar inter-session edges: the right translation offset at every other keyframe, but the yaw is 'unknown' (sigma 1 rad: free), so GNC keeps B's 5 deg
     inter = []
     for k in range(5, 25, 4):
-        dxy = (A[k, :2] - B[k, :2])                                                              # take A-frame as the gauge
-        inter.append(Edge(1, k, 0, k, np.array([dxy[0], dxy[1], 0.0]), 0.5, 1.0))                # translation 0.5 m sigma, rotation 1 rad (effectively no constraint)
+        dxy = A[k, :2] - B[k, :2]  # take A-frame as the gauge
+        inter.append(
+            Edge(1, k, 0, k, np.array([dxy[0], dxy[1], 0.0]), 0.5, 1.0)
+        )  # translation 0.5 m sigma, rotation 1 rad (effectively no constraint)
     F = optimise_fields(poses, odo, inter, spacing=10)
     yaw_after = np.mean([F[1][k, 2] - F[0][k, 2] for k in range(len(A))])
-    assert abs(np.degrees(yaw_after)) > 2.0                                                      # confirms radar alone leaves the offset
+    assert abs(np.degrees(yaw_after)) > 2.0  # confirms radar alone leaves the offset
 
     # add image rotation edges: each one says 'the relative yaw from B to A should be 0' (B and A have the same heading), with sigma 0.3 deg
     img_edges = []

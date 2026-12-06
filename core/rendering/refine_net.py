@@ -13,11 +13,18 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-IN_CH = 3 + 9 + 3          # render, 3 warped sources, 3 visibility masks
+IN_CH = 3 + 9 + 3  # render, 3 warped sources, 3 visibility masks
 
 
 def _block(i, o):
-    return nn.Sequential(nn.Conv2d(i, o, 3, padding=1), nn.GroupNorm(8, o), nn.SiLU(), nn.Conv2d(o, o, 3, padding=1), nn.GroupNorm(8, o), nn.SiLU())
+    return nn.Sequential(
+        nn.Conv2d(i, o, 3, padding=1),
+        nn.GroupNorm(8, o),
+        nn.SiLU(),
+        nn.Conv2d(o, o, 3, padding=1),
+        nn.GroupNorm(8, o),
+        nn.SiLU(),
+    )
 
 
 class RefineNet(nn.Module):
@@ -46,6 +53,8 @@ class RefineNet(nn.Module):
         return (x[:, :3] + self.out(h)).clamp(0, 1)
 
 
-def make_input(render_rgb: torch.Tensor, warps_rgb: torch.Tensor, vis: torch.Tensor) -> torch.Tensor:
+def make_input(
+    render_rgb: torch.Tensor, warps_rgb: torch.Tensor, vis: torch.Tensor
+) -> torch.Tensor:
     """render_rgb [B, 3, H, W], warps_rgb [B, 3, 3, H, W] (3 sources), vis [B, 3, H, W] -> [B, IN_CH, H, W]"""
     return torch.cat([render_rgb, warps_rgb.flatten(1, 2), vis], 1)

@@ -20,7 +20,9 @@ def test_sky_floaters_are_pruned_and_ground_gaussians_are_kept():
     sky = torch.zeros(len(poses), H, W, dtype=torch.bool, device="cuda")
     sky[:, : H // 2] = True
     # one Gaussian far away ABOVE the cameras (projects into the sky mask); one at ground level in front (projects into the ground, which is NOT sky)
-    xyz = np.array([[0.5, -5.0, 20.0], [0.5, 2.0, 15.0]])                            # y=-5 is high in the image (above principal point) -> top half; y=+2 at 15 m is below centre
+    xyz = np.array(
+        [[0.5, -5.0, 20.0], [0.5, 2.0, 15.0]]
+    )  # y=-5 is high in the image (above principal point) -> top half; y=+2 at 15 m is below centre
     m = GaussianModel(xyz, np.ones((2, 3)), 10.0)
     # build the rasterizer-style world_view matrices (= (w2c)^T in our convention)
     cams_data = []

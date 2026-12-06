@@ -35,21 +35,40 @@ def split(P, edges, t_list, odo_sigma, thresh=8.0, cuts=None, soft_links=True):
     for s, t in enumerate(t_list):
         look = np.zeros((len(t), 2), int)
         bounds = [0, *sorted(int(c) for c in cuts[s]), len(t)] if cuts is not None else None
-        for a, b in ([(bounds[i], bounds[i + 1]) for i in range(len(bounds) - 1)] if bounds else gap_segments(t, thresh)):
+        for a, b in (
+            [(bounds[i], bounds[i + 1]) for i in range(len(bounds) - 1)]
+            if bounds
+            else gap_segments(t, thresh)
+        ):
             look[a:b, 0] = len(seg_map)
             look[a:b, 1] = np.arange(b - a)
             seg_map.append((s, a, b))
         lookup.append(look)
     P_seg = [P[s][a:b].copy() for s, a, b in seg_map]
-    odo = [[(k, k + 1, relative(p[k], p[k + 1]), *odo_sigma) for k in range(len(p) - 1)] for p in P_seg]
+    odo = [
+        [(k, k + 1, relative(p[k], p[k + 1]), *odo_sigma) for k in range(len(p) - 1)] for p in P_seg
+    ]
     out = []
     for e in edges:
         (so, no), (st, nt) = lookup[e[0]][e[1]], lookup[e[2]][e[3]]
         out.append((int(so), int(no), int(st), int(nt), *e[4:]))
     for si, (s, a, b) in enumerate(seg_map):
-        if a > 0 and soft_links:                                      # soft link to the previous segment of the same session: pose of this segment's first keyframe in the previous one's last
+        if (
+            a > 0 and soft_links
+        ):  # soft link to the previous segment of the same session: pose of this segment's first keyframe in the previous one's last
             gap = float(t_list[s][a] - t_list[s][a - 1])
-            out.append((si - 1, a - 1 - seg_map[si - 1][1], si, 0, relative(P[s][a - 1], P[s][a]), LINK_M_PER_S * gap, np.radians(LINK_DEG_PER_S * gap), 0.0))
+            out.append(
+                (
+                    si - 1,
+                    a - 1 - seg_map[si - 1][1],
+                    si,
+                    0,
+                    relative(P[s][a - 1], P[s][a]),
+                    LINK_M_PER_S * gap,
+                    np.radians(LINK_DEG_PER_S * gap),
+                    0.0,
+                )
+            )
     return P_seg, odo, out, seg_map
 
 

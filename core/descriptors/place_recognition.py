@@ -25,12 +25,26 @@ def mutual_matches(sim: np.ndarray) -> np.ndarray:
     return np.stack([q, a[q]], 1)
 
 
-def verify(q_xy: np.ndarray, db_xy: np.ndarray, sim: np.ndarray, tau: float = TAU_M, iters: int = ITERS, seed: int = 0) -> tuple[int, np.ndarray]:
+def verify(
+    q_xy: np.ndarray,
+    db_xy: np.ndarray,
+    sim: np.ndarray,
+    tau: float = TAU_M,
+    iters: int = ITERS,
+    seed: int = 0,
+) -> tuple[int, np.ndarray]:
     """-> (number of inlier correspondences of the best rigid transform, 3x3 homogeneous transform query -> database)."""
     return verify_matches(q_xy, db_xy, mutual_matches(sim), tau, iters, seed)
 
 
-def verify_matches(q_xy: np.ndarray, db_xy: np.ndarray, m: np.ndarray, tau: float = TAU_M, iters: int = ITERS, seed: int = 0) -> tuple[int, np.ndarray]:
+def verify_matches(
+    q_xy: np.ndarray,
+    db_xy: np.ndarray,
+    m: np.ndarray,
+    tau: float = TAU_M,
+    iters: int = ITERS,
+    seed: int = 0,
+) -> tuple[int, np.ndarray]:
     """RANSAC on given putative correspondences m [K, 2] (query index, database index)."""
     T = np.eye(3)
     if len(m) < 2:
@@ -43,13 +57,13 @@ def verify_matches(q_xy: np.ndarray, db_xy: np.ndarray, m: np.ndarray, tau: floa
     i, j = i[ok], j[ok]
     dp, dq = P[j] - P[i], Q[j] - Q[i]
     ok = np.abs(np.linalg.norm(dp, axis=1) - np.linalg.norm(dq, axis=1)) < 2 * tau
-    ok &= np.linalg.norm(dp, axis=1) > 4 * tau          # a short baseline gives an ill-conditioned rotation
+    ok &= np.linalg.norm(dp, axis=1) > 4 * tau  # a short baseline gives an ill-conditioned rotation
     i, j, dp, dq = i[ok], j[ok], dp[ok], dq[ok]
     if not len(i):
         return 0, T
     th = np.arctan2(dq[:, 1], dq[:, 0]) - np.arctan2(dp[:, 1], dp[:, 0])
     c, s = np.cos(th), np.sin(th)
-    R = np.stack([np.stack([c, -s], -1), np.stack([s, c], -1)], -2)             # [H, 2, 2]
+    R = np.stack([np.stack([c, -s], -1), np.stack([s, c], -1)], -2)  # [H, 2, 2]
     t = (Q[i] + Q[j]) / 2 - np.einsum("hab,hb->ha", R, (P[i] + P[j]) / 2)
     err = np.linalg.norm(np.einsum("hab,nb->hna", R, P) + t[:, None] - Q[None], axis=-1)
     n_in = (err < tau).sum(1)
@@ -63,7 +77,7 @@ GRID = 256
 CELL_M = 1.0
 SIGMA_M = 0.75
 ROT_STEP_DEG = 2.0
-MAX_SHIFT_M = 50.0         # translation search radius (the candidates are already within ~50 m)
+MAX_SHIFT_M = 50.0  # translation search radius (the candidates are already within ~50 m)
 
 
 def _raster(xy, th, device):
@@ -78,7 +92,9 @@ def _raster(xy, th, device):
     ok = (ix >= 0) & (ix < GRID) & (iy >= 0) & (iy < GRID)
     g = torch.zeros(len(th), GRID * GRID, device=device)
     r = torch.arange(len(th), device=device)[:, None].expand_as(ix)
-    g.index_put_((r[ok], (ix * GRID + iy)[ok]), torch.ones(int(ok.sum()), device=device), accumulate=True)
+    g.index_put_(
+        (r[ok], (ix * GRID + iy)[ok]), torch.ones(int(ok.sum()), device=device), accumulate=True
+    )
     return _blur(g.view(len(th), GRID, GRID))
 
 
@@ -90,7 +106,9 @@ def _blur(g):
     return torch.fft.irfft2(torch.fft.rfft2(g) * h[:, : GRID // 2 + 1], s=(GRID, GRID))
 
 
-def verify_bev(q_xy: np.ndarray, db_xy: np.ndarray, device: str = "cuda") -> tuple[float, np.ndarray]:
+def verify_bev(
+    q_xy: np.ndarray, db_xy: np.ndarray, device: str = "cuda"
+) -> tuple[float, np.ndarray]:
     """-> (normalised correlation peak in [0, 1], 3x3 transform query -> database), descriptors not used.
 
     The query centroids are rotated through all angles in steps of ROT_STEP_DEG; each rotated map is cross-correlated with the database map by FFT.
@@ -101,8 +119,14 @@ def verify_bev(q_xy: np.ndarray, db_xy: np.ndarray, device: str = "cuda") -> tup
         return 0.0, np.eye(3)
     th = torch.arange(0, 2 * np.pi, np.radians(ROT_STEP_DEG), device=device)
     q = _raster(torch.as_tensor(q_xy, dtype=torch.float32, device=device), th, device)
-    d = _raster(torch.as_tensor(db_xy, dtype=torch.float32, device=device), torch.zeros(1, device=device), device)[0]
-    cc = torch.fft.irfft2(torch.fft.rfft2(d)[None] * torch.fft.rfft2(q).conj(), s=(GRID, GRID))      # cc[r, a, b] = sum_x d[x + (a, b)] q_r[x]
+    d = _raster(
+        torch.as_tensor(db_xy, dtype=torch.float32, device=device),
+        torch.zeros(1, device=device),
+        device,
+    )[0]
+    cc = torch.fft.irfft2(
+        torch.fft.rfft2(d)[None] * torch.fft.rfft2(q).conj(), s=(GRID, GRID)
+    )  # cc[r, a, b] = sum_x d[x + (a, b)] q_r[x]
     norm = (q.flatten(1).norm(dim=1) * d.norm()).clamp_min(1e-9)
     cc = cc / norm[:, None, None]
     f = torch.fft.fftfreq(GRID, d=1.0 / GRID, device=device) * CELL_M

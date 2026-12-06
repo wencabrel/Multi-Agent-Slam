@@ -2,7 +2,15 @@
 
 import numpy as np
 
-from core.comm.payload import ByteMeter, pack_broadcast, pack_edge, pack_poses, unpack_broadcast, unpack_edge, unpack_poses
+from core.comm.payload import (
+    ByteMeter,
+    pack_broadcast,
+    pack_edge,
+    pack_poses,
+    unpack_broadcast,
+    unpack_edge,
+    unpack_poses,
+)
 
 
 def test_broadcast_roundtrip_and_size():
@@ -11,7 +19,12 @@ def test_broadcast_roundtrip_and_size():
     b = pack_broadcast(2, 123, [1.0, -2.0, 0.5], ring, xy)
     assert len(b) == 8 + 12 + 20 + 4 * 64
     s, kf, pose, r, x = unpack_broadcast(b)
-    assert (s, kf) == (2, 123) and np.allclose(pose, [1.0, -2.0, 0.5]) and np.allclose(r, ring, atol=5e-3) and np.abs(x - xy).max() < 0.1      # fp16 positions: < 0.1 m at 100 m
+    assert (
+        (s, kf) == (2, 123)
+        and np.allclose(pose, [1.0, -2.0, 0.5])
+        and np.allclose(r, ring, atol=5e-3)
+        and np.abs(x - xy).max() < 0.1
+    )  # fp16 positions: < 0.1 m at 100 m
 
 
 def test_edge_roundtrip_and_size():

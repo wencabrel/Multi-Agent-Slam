@@ -10,7 +10,14 @@ import numpy as np
 from core.uncertainty.propagation import fuse_information
 
 
-def fused_shifts(xy_a: np.ndarray, cov_a: np.ndarray, xy_b: np.ndarray, cov_b: np.ndarray, matches: np.ndarray, weights: str = "fim"):
+def fused_shifts(
+    xy_a: np.ndarray,
+    cov_a: np.ndarray,
+    xy_b: np.ndarray,
+    cov_b: np.ndarray,
+    matches: np.ndarray,
+    weights: str = "fim",
+):
     """-> shift_a [Na, 2], shift_b [Nb, 2]: the displacement of each cluster centroid to the fused centroid (zero when unmatched)"""
     sa, sb = np.zeros_like(xy_a), np.zeros_like(xy_b)
     for i, j in matches:

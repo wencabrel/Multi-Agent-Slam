@@ -18,7 +18,17 @@ import torch.nn.functional as F
 from core.rendering.ibr import _subset_cost, blend_at_depth, splat_depth
 
 
-def ground_plane(depth: np.ndarray, valid: np.ndarray, K: np.ndarray, keep: np.ndarray, row_lo: int = 290, row_hi: int = 420, thresh: float = 0.06, iters: int = 300, seed: int = 0):
+def ground_plane(
+    depth: np.ndarray,
+    valid: np.ndarray,
+    K: np.ndarray,
+    keep: np.ndarray,
+    row_lo: int = 290,
+    row_hi: int = 420,
+    thresh: float = 0.06,
+    iters: int = 300,
+    seed: int = 0,
+):
     """Plane n.X = h (camera frame, y down, unit n, h > 0 = camera height) of the road from the valid depth of the lower image band; -> (n, h, n_inliers) or None."""
     H, W = depth.shape
     vs, us = np.mgrid[row_lo:row_hi, 0:W]
@@ -38,7 +48,7 @@ def ground_plane(depth: np.ndarray, valid: np.ndarray, K: np.ndarray, keep: np.n
         n = n / nn
         if n[1] < 0:
             n = -n
-        if n[1] < 0.8:                                     # a road is roughly perpendicular to the camera's down axis
+        if n[1] < 0.8:  # a road is roughly perpendicular to the camera's down axis
             continue
         d = n @ s[0]
         k = int((np.abs(X @ n - d) < thresh).sum())
@@ -58,7 +68,8 @@ def ground_plane(depth: np.ndarray, valid: np.ndarray, K: np.ndarray, keep: np.n
 def merge_depths(ds: list, vs: list, baselines: list, rel_tol: float = 0.12):
     """Depth of one photograph from SEVERAL partner views.  A foliage pixel hidden from the frame ahead is usually visible from the frame behind (the occlusions fall on opposite sides): measured on NTU loop1, 26 %
     of the foliage pixels had no valid depth from a single partner (forward-backward check), and the render then had no surface there.  Where several partners are valid and agree (within rel_tol) the depth is
-    the baseline-weighted mean; where they disagree the longer baseline (more accurate triangulation) wins; where one is valid it is used.  -> (depth, valid)."""
+    the baseline-weighted mean; where they disagree the longer baseline (more accurate triangulation) wins; where one is valid it is used.  -> (depth, valid).
+    """
     D = np.stack(ds)
     V = np.stack(vs)
     w = np.asarray(baselines, np.float32)[:, None, None] * V
@@ -74,18 +85,34 @@ def merge_depths(ds: list, vs: list, baselines: list, rel_tol: float = 0.12):
 def session_plane(planes: list, h_range=(0.8, 2.6), max_tilt_deg: float = 15.0):
     """One road plane (n, h) in the CAMERA frame for a whole session, from per-frame fits [(n, h, n_inliers)].  Measured (NTU loop1, 2026-12-03): per-frame RANSAC fits on flow depth were implausible in 44 % of the
     frames (height -2.3 .. +2.8 m, tilt off by up to 24 deg) and still scattered +-0.3 m / +-3 deg among the plausible ones.  The camera is rigid on the car, so the plane is nearly constant: the median of the plausible
-    fits is a much better plane than any single noisy fit.  -> (unit n, h, number of fits used) or None."""
-    good = [(np.asarray(n, float), float(h)) for n, h, _ in planes if h_range[0] < h < h_range[1] and np.degrees(np.arccos(np.clip(abs(n[1]), 0, 1))) < max_tilt_deg]
+    fits is a much better plane than any single noisy fit.  -> (unit n, h, number of fits used) or None.
+    """
+    good = [
+        (np.asarray(n, float), float(h))
+        for n, h, _ in planes
+        if h_range[0] < h < h_range[1]
+        and np.degrees(np.arccos(np.clip(abs(n[1]), 0, 1))) < max_tilt_deg
+    ]
     if len(good) < 5:
         return None
     n = np.median(np.stack([g[0] for g in good]), 0)
     return n / np.linalg.norm(n), float(np.median([g[1] for g in good])), len(good)
 
 
-def regularise_depth(depth: np.ndarray, valid: np.ndarray, plane, K: np.ndarray, keep: np.ndarray, tol: float = 0.25, max_z: float = 50.0, min_z: float = 3.0):
+def regularise_depth(
+    depth: np.ndarray,
+    valid: np.ndarray,
+    plane,
+    K: np.ndarray,
+    keep: np.ndarray,
+    tol: float = 0.25,
+    max_z: float = 50.0,
+    min_z: float = 3.0,
+):
     """Below the horizon of the plane, a pixel with no valid depth, or a depth within `tol` (relative) of the plane's, takes the plane's depth (a road is not a free-form surface); other depths (cars,
     kerbs, vegetation standing on the road) are kept.  min_z: no plane fill closer than this.  Within 1-3 m of the camera a sideways shift of the target magnifies the splat so much that it leaves rows of
-    cracks (a dashed / checkerboard pattern on the road in front of the bonnet, NTU 2026-12-03); those pixels are better left without depth (smooth fill).  -> (depth, valid)."""
+    cracks (a dashed / checkerboard pattern on the road in front of the bonnet, NTU 2026-12-03); those pixels are better left without depth (smooth fill).  -> (depth, valid).
+    """
     if plane is None:
         return depth, valid
     n, h, _ = plane
@@ -101,7 +128,15 @@ def regularise_depth(depth: np.ndarray, valid: np.ndarray, plane, K: np.ndarray,
     return d, valid | take
 
 
-def choose_sources(cams: list, target_cam: np.ndarray, max_dist: float = 4.0, max_head_deg: float = 25.0, n_src: int = 5, min_spacing: float = 0.9, behind: tuple | None = None):
+def choose_sources(
+    cams: list,
+    target_cam: np.ndarray,
+    max_dist: float = 4.0,
+    max_head_deg: float = 25.0,
+    n_src: int = 5,
+    min_spacing: float = 0.9,
+    behind: tuple | None = None,
+):
     """indices of up to n_src source cameras near the target (heading within max_head_deg), nearest first, each at least min_spacing m from the ones already chosen.
     behind=(lo, hi): one of the sources is the nearest camera that is lo..hi metres BEHIND the target along its forward axis: it sees the road just ahead of the target's bonnet, which sources ahead of the
     target cannot (measured: black band at the bottom of the render without it)."""
@@ -112,7 +147,9 @@ def choose_sources(cams: list, target_cam: np.ndarray, max_dist: float = 4.0, ma
     out = []
     if behind is not None:
         along = (c - target_cam[:3, 3]) @ target_cam[:3, 2]
-        lat = np.linalg.norm((c - target_cam[:3, 3]) - along[:, None] * target_cam[:3, 2][None], axis=1)
+        lat = np.linalg.norm(
+            (c - target_cam[:3, 3]) - along[:, None] * target_cam[:3, 2][None], axis=1
+        )
         cand = [i for i in ok if -behind[1] <= along[i] <= -behind[0] and lat[i] < max_dist]
         if cand:
             out.append(int(min(cand, key=lambda i: lat[i])))
@@ -124,14 +161,44 @@ def choose_sources(cams: list, target_cam: np.ndarray, max_dist: float = 4.0, ma
     return out
 
 
-def render_multi(target_cam, srcs: list, K, size, hood_t, mode: str = "robust", sharp: float = 0.04, ground_fill: bool = False, refine: bool = False, oracle_rgb=None, fill_mask: np.ndarray | None = None, match_exposure: bool = False, return_warps: bool = False, **refine_kw):
+def render_multi(
+    target_cam,
+    srcs: list,
+    K,
+    size,
+    hood_t,
+    mode: str = "robust",
+    sharp: float = 0.04,
+    ground_fill: bool = False,
+    refine: bool = False,
+    oracle_rgb=None,
+    fill_mask: np.ndarray | None = None,
+    match_exposure: bool = False,
+    return_warps: bool = False,
+    **refine_kw,
+):
     """srcs: list of (cam, bgr_image uint8 [H, W, 3], depth [H, W], valid [H, W]).  -> (image [H, W, 3] float BGR in [0, 1], coverage [H, W] bool = some source sees the point)"""
     refs = [(q[0], q[2], q[3]) for q in srcs]
     D = splat_depth(refs, target_cam, K, size)
-    imgs = torch.stack([torch.from_numpy(np.ascontiguousarray(q[1][..., ::-1])).permute(2, 0, 1).float().cuda() / 255.0 for q in srcs])
+    imgs = torch.stack(
+        [
+            torch.from_numpy(np.ascontiguousarray(q[1][..., ::-1])).permute(2, 0, 1).float().cuda()
+            / 255.0
+            for q in srcs
+        ]
+    )
     cams = [q[0] for q in srcs]
     if refine:
-        D = refine_depth(D, target_cam, cams, imgs, K, hood_t[None].expand(len(srcs), -1, -1), oracle_rgb=oracle_rgb, **refine_kw)
+        D = refine_depth(
+            D,
+            target_cam,
+            cams,
+            imgs,
+            K,
+            hood_t[None].expand(len(srcs), -1, -1),
+            oracle_rgb=oracle_rgb,
+            **refine_kw,
+        )
     masks = hood_t[None].expand(len(srcs), -1, -1)
     if mode == "layered":
         img = render_layered(target_cam, srcs, K, size, hood_t, ground_fill=ground_fill)
@@ -143,8 +210,17 @@ def render_multi(target_cam, srcs: list, K, size, hood_t, mode: str = "robust", 
         return img, D.cpu().numpy()
     if match_exposure:
         imgs = imgs * exposure_gains(D, target_cam, cams, imgs, K, masks)[:, :, None, None]
-    if mode == "mix":                                           # mean of the sharp (nearest-source) and the averaged (robust) rendering: lower squared error where the geometry is uncertain (foliage)
-        out = 0.5 * (blend_at_depth(D, target_cam, cams, imgs, K, src_masks=masks, sharp=sharp, mode="nearest") + blend_at_depth(D, target_cam, cams, imgs, K, src_masks=masks, sharp=sharp, mode="robust"))
+    if (
+        mode == "mix"
+    ):  # mean of the sharp (nearest-source) and the averaged (robust) rendering: lower squared error where the geometry is uncertain (foliage)
+        out = 0.5 * (
+            blend_at_depth(
+                D, target_cam, cams, imgs, K, src_masks=masks, sharp=sharp, mode="nearest"
+            )
+            + blend_at_depth(
+                D, target_cam, cams, imgs, K, src_masks=masks, sharp=sharp, mode="robust"
+            )
+        )
     else:
         out = blend_at_depth(D, target_cam, cams, imgs, K, src_masks=masks, sharp=sharp, mode=mode)
     img = np.ascontiguousarray(out.permute(1, 2, 0).cpu().numpy()[..., ::-1])
@@ -157,16 +233,37 @@ def render_multi(target_cam, srcs: list, K, size, hood_t, mode: str = "robust", 
 
 
 @torch.no_grad()
-def refine_depth(depth: torch.Tensor, target_cam, src_cams, src_imgs: torch.Tensor, K, src_masks=None, rel_range: float = 0.3, n_cand: int = 21, win: int = 5, prior: float = 0.02, oracle_rgb: torch.Tensor | None = None):
+def refine_depth(
+    depth: torch.Tensor,
+    target_cam,
+    src_cams,
+    src_imgs: torch.Tensor,
+    K,
+    src_masks=None,
+    rel_range: float = 0.3,
+    n_cand: int = 21,
+    win: int = 5,
+    prior: float = 0.02,
+    oracle_rgb: torch.Tensor | None = None,
+):
     """Cross-source depth refinement (sources only, the target photograph is never used).  The forward-warped depth is a good prior but wrong where the flow depth of a source was wrong.  For every target
     pixel, depths d0 * (1 + delta), delta in [-rel_range, rel_range], are tried; the cost of a candidate is the colour disagreement between the best-agreeing PAIR of sources that see the point (so a source looking
-    at an occluder does not spoil it), box-filtered over `win` pixels, plus `prior` * |delta| (stay with the prior unless the sources clearly prefer another depth).  -> refined depth [H, W]."""
+    at an occluder does not spoil it), box-filtered over `win` pixels, plus `prior` * |delta| (stay with the prior unless the sources clearly prefer another depth).  -> refined depth [H, W].
+    """
     dev = src_imgs.device
     S, _, H, W = src_imgs.shape
     Kt = torch.tensor(K, dtype=torch.float32, device=dev)
-    vs, us = torch.meshgrid(torch.arange(H, device=dev, dtype=torch.float32), torch.arange(W, device=dev, dtype=torch.float32), indexing="ij")
-    rays = torch.stack([(us - Kt[0, 2]) / Kt[0, 0], (vs - Kt[1, 2]) / Kt[1, 1], torch.ones_like(us)], -1)
-    rel = torch.linalg.inv(torch.tensor(np.stack(src_cams), dtype=torch.float32, device=dev)) @ torch.tensor(target_cam, dtype=torch.float32, device=dev)
+    vs, us = torch.meshgrid(
+        torch.arange(H, device=dev, dtype=torch.float32),
+        torch.arange(W, device=dev, dtype=torch.float32),
+        indexing="ij",
+    )
+    rays = torch.stack(
+        [(us - Kt[0, 2]) / Kt[0, 0], (vs - Kt[1, 2]) / Kt[1, 1], torch.ones_like(us)], -1
+    )
+    rel = torch.linalg.inv(
+        torch.tensor(np.stack(src_cams), dtype=torch.float32, device=dev)
+    ) @ torch.tensor(target_cam, dtype=torch.float32, device=dev)
     R, t = rel[:, :3, :3], rel[:, :3, 3]
     ok_src = None if src_masks is None else (~src_masks).float()[:, None]
     deltas = torch.linspace(-rel_range, rel_range, n_cand, device=dev)
@@ -179,16 +276,31 @@ def refine_depth(depth: torch.Tensor, target_cam, src_cams, src_imgs: torch.Tens
         u = Xs[..., 0] / z.clamp_min(1e-3) * Kt[0, 0] + Kt[0, 2]
         v = Xs[..., 1] / z.clamp_min(1e-3) * Kt[1, 1] + Kt[1, 2]
         grid = torch.stack([2.0 * u / (W - 1) - 1.0, 2.0 * v / (H - 1) - 1.0], -1)
-        col = F.grid_sample(src_imgs, grid, mode="bilinear", padding_mode="zeros", align_corners=True)
+        col = F.grid_sample(
+            src_imgs, grid, mode="bilinear", padding_mode="zeros", align_corners=True
+        )
         val = ((z > 0.2) & (u >= 0) & (u <= W - 1) & (v >= 0) & (v <= H - 1)).float()[:, None]
         if ok_src is not None:
-            val = val * (F.grid_sample(ok_src, grid, mode="nearest", padding_mode="zeros", align_corners=True) > 0.5).float()
-        if oracle_rgb is not None:                      # DIAGNOSTIC ONLY (uses the real target frame): the best-matching visible source per pixel
+            val = (
+                val
+                * (
+                    F.grid_sample(
+                        ok_src, grid, mode="nearest", padding_mode="zeros", align_corners=True
+                    )
+                    > 0.5
+                ).float()
+            )
+        if (
+            oracle_rgb is not None
+        ):  # DIAGNOSTIC ONLY (uses the real target frame): the best-matching visible source per pixel
             dd = (col - oracle_rgb[None]).abs().mean(1)
             c = torch.where(val[:, 0] > 0, dd, torch.full_like(dd, 1.0)).min(0).values
         else:
             c = _subset_cost(col, val)
-        c = F.avg_pool2d(c[None, None], win, 1, win // 2, count_include_pad=False)[0, 0] + prior * dl.abs()
+        c = (
+            F.avg_pool2d(c[None, None], win, 1, win // 2, count_include_pad=False)[0, 0]
+            + prior * dl.abs()
+        )
         better = c < best
         best = torch.where(better, c, best)
         best_d = torch.where(better, d, best_d)
@@ -204,21 +316,45 @@ def fill_holes(img_bgr: np.ndarray, region: np.ndarray, radius: int = 7) -> np.n
     if not hole.any():
         return img_bgr
     u8 = (np.clip(img_bgr, 0, 1) * 255).astype(np.uint8)
-    out = cv2.inpaint(u8, hole.astype(np.uint8) * 255, radius, cv2.INPAINT_TELEA).astype(np.float32) / 255
+    out = (
+        cv2.inpaint(u8, hole.astype(np.uint8) * 255, radius, cv2.INPAINT_TELEA).astype(np.float32)
+        / 255
+    )
     return np.where(hole[..., None], out, img_bgr)
 
 
 @torch.no_grad()
-def exposure_gains(depth: torch.Tensor, target_cam, src_cams, src_imgs: torch.Tensor, K, src_masks=None, lo: float = 0.7, hi: float = 1.4) -> torch.Tensor:
+def exposure_gains(
+    depth: torch.Tensor,
+    target_cam,
+    src_cams,
+    src_imgs: torch.Tensor,
+    K,
+    src_masks=None,
+    lo: float = 0.7,
+    hi: float = 1.4,
+) -> torch.Tensor:
     """Per-source, per-channel gain [S, 3] that makes the sources agree in brightness where they overlap in the target view (auto-exposure and lighting differ between photographs; without it the
-    switch from one source to another leaves visible rectangular tone patches).  gain_s = median over the pixels seen by >= 2 sources of (mean colour of the OTHER sources) / (colour of s), clipped."""
+    switch from one source to another leaves visible rectangular tone patches).  gain_s = median over the pixels seen by >= 2 sources of (mean colour of the OTHER sources) / (colour of s), clipped.
+    """
     dev = src_imgs.device
     S, _, H, W = src_imgs.shape
     Kt = torch.tensor(K, dtype=torch.float32, device=dev)
-    vs, us = torch.meshgrid(torch.arange(H, device=dev, dtype=torch.float32), torch.arange(W, device=dev, dtype=torch.float32), indexing="ij")
-    rays = torch.stack([(us - Kt[0, 2]) / Kt[0, 0], (vs - Kt[1, 2]) / Kt[1, 1], torch.ones_like(us)], -1)
-    rel = torch.linalg.inv(torch.tensor(np.stack(src_cams), dtype=torch.float32, device=dev)) @ torch.tensor(target_cam, dtype=torch.float32, device=dev)
-    Xs = torch.einsum("sij,hwj->shwi", rel[:, :3, :3], rays * depth[..., None]) + rel[:, :3, 3][:, None, None, :]
+    vs, us = torch.meshgrid(
+        torch.arange(H, device=dev, dtype=torch.float32),
+        torch.arange(W, device=dev, dtype=torch.float32),
+        indexing="ij",
+    )
+    rays = torch.stack(
+        [(us - Kt[0, 2]) / Kt[0, 0], (vs - Kt[1, 2]) / Kt[1, 1], torch.ones_like(us)], -1
+    )
+    rel = torch.linalg.inv(
+        torch.tensor(np.stack(src_cams), dtype=torch.float32, device=dev)
+    ) @ torch.tensor(target_cam, dtype=torch.float32, device=dev)
+    Xs = (
+        torch.einsum("sij,hwj->shwi", rel[:, :3, :3], rays * depth[..., None])
+        + rel[:, :3, 3][:, None, None, :]
+    )
     z = Xs[..., 2]
     u = Xs[..., 0] / z.clamp_min(1e-3) * Kt[0, 0] + Kt[0, 2]
     v = Xs[..., 1] / z.clamp_min(1e-3) * Kt[1, 1] + Kt[1, 2]
@@ -226,11 +362,22 @@ def exposure_gains(depth: torch.Tensor, target_cam, src_cams, src_imgs: torch.Te
     col = F.grid_sample(src_imgs, grid, mode="bilinear", padding_mode="zeros", align_corners=True)
     val = ((z > 0.2) & (u >= 0) & (u <= W - 1) & (v >= 0) & (v <= H - 1)).float()[:, None]
     if src_masks is not None:
-        val = val * (F.grid_sample((~src_masks).float()[:, None], grid, mode="nearest", padding_mode="zeros", align_corners=True) > 0.5).float()
-    nv = val.sum(0)
+        val = (
+            val
+            * (
+                F.grid_sample(
+                    (~src_masks).float()[:, None],
+                    grid,
+                    mode="nearest",
+                    padding_mode="zeros",
+                    align_corners=True,
+                )
+                > 0.5
+            ).float()
+        )
     gains = torch.ones(S, 3, device=dev)
     for sidx in range(S):
-        others = (val.sum(0) - val[sidx])
+        others = val.sum(0) - val[sidx]
         m = (val[sidx, 0] > 0) & (others[0] > 0) & (col[sidx].mean(0) > 0.05)
         if int(m.sum()) < 500:
             continue
@@ -241,15 +388,28 @@ def exposure_gains(depth: torch.Tensor, target_cam, src_cams, src_imgs: torch.Te
 
 
 @torch.no_grad()
-def warp_sources(depth: torch.Tensor, target_cam, src_cams, src_imgs: torch.Tensor, K, src_masks=None):
+def warp_sources(
+    depth: torch.Tensor, target_cam, src_cams, src_imgs: torch.Tensor, K, src_masks=None
+):
     """Every source photograph sampled into the target view at `depth` -> (colours [S, 3, H, W] RGB in [0, 1], visibility [S, H, W] in {0, 1}).  Input of the learned refinement (core/rendering/refine_net.py)."""
     dev = src_imgs.device
     S, _, H, W = src_imgs.shape
     Kt = torch.tensor(K, dtype=torch.float32, device=dev)
-    vs, us = torch.meshgrid(torch.arange(H, device=dev, dtype=torch.float32), torch.arange(W, device=dev, dtype=torch.float32), indexing="ij")
-    rays = torch.stack([(us - Kt[0, 2]) / Kt[0, 0], (vs - Kt[1, 2]) / Kt[1, 1], torch.ones_like(us)], -1)
-    rel = torch.linalg.inv(torch.tensor(np.stack(src_cams), dtype=torch.float32, device=dev)) @ torch.tensor(target_cam, dtype=torch.float32, device=dev)
-    Xs = torch.einsum("sij,hwj->shwi", rel[:, :3, :3], rays * depth[..., None]) + rel[:, :3, 3][:, None, None, :]
+    vs, us = torch.meshgrid(
+        torch.arange(H, device=dev, dtype=torch.float32),
+        torch.arange(W, device=dev, dtype=torch.float32),
+        indexing="ij",
+    )
+    rays = torch.stack(
+        [(us - Kt[0, 2]) / Kt[0, 0], (vs - Kt[1, 2]) / Kt[1, 1], torch.ones_like(us)], -1
+    )
+    rel = torch.linalg.inv(
+        torch.tensor(np.stack(src_cams), dtype=torch.float32, device=dev)
+    ) @ torch.tensor(target_cam, dtype=torch.float32, device=dev)
+    Xs = (
+        torch.einsum("sij,hwj->shwi", rel[:, :3, :3], rays * depth[..., None])
+        + rel[:, :3, 3][:, None, None, :]
+    )
     z = Xs[..., 2]
     u = Xs[..., 0] / z.clamp_min(1e-3) * Kt[0, 0] + Kt[0, 2]
     v = Xs[..., 1] / z.clamp_min(1e-3) * Kt[1, 1] + Kt[1, 2]
@@ -257,18 +417,35 @@ def warp_sources(depth: torch.Tensor, target_cam, src_cams, src_imgs: torch.Tens
     col = F.grid_sample(src_imgs, grid, mode="bilinear", padding_mode="zeros", align_corners=True)
     val = ((z > 0.2) & (u >= 0) & (u <= W - 1) & (v >= 0) & (v <= H - 1)).float()
     if src_masks is not None:
-        val = val * (F.grid_sample((~src_masks).float()[:, None], grid, mode="nearest", padding_mode="zeros", align_corners=True)[:, 0] > 0.5).float()
+        val = (
+            val
+            * (
+                F.grid_sample(
+                    (~src_masks).float()[:, None],
+                    grid,
+                    mode="nearest",
+                    padding_mode="zeros",
+                    align_corners=True,
+                )[:, 0]
+                > 0.5
+            ).float()
+        )
     return col, val
 
 
 @torch.no_grad()
-def render_layered(target_cam, srcs: list, K, size, hood_t, grow: int = 2, ground_fill: bool = False) -> np.ndarray:
+def render_layered(
+    target_cam, srcs: list, K, size, hood_t, grow: int = 2, ground_fill: bool = False
+) -> np.ndarray:
     """Per-source rendering with fall-back, instead of one merged depth.  Measured (NTU loop2 cross-session, 2026-12-03): 1 source 17.55 dB, 2 sources 17.21, 3 sources 16.63 with the merged z-buffer + colour-consensus
     blend: a wrong depth from ANY source contaminates every pixel (flying pixels in foliage win the z-buffer), and the colour gate then picks colours by agreement with that wrong depth (ghosts, doubled edges).
     Here each source is forward-warped with ITS OWN depth only (self-consistent with its own colours), sources are visited from the nearest camera outward, and a farther source is used only where all nearer
-    ones have no surface (hole, disocclusion, outside their image).  `grow` px dilation of the covered area includes the cracks that the splat fills.  -> BGR float image [H, W, 3], zeros where no source covers."""
+    ones have no surface (hole, disocclusion, outside their image).  `grow` px dilation of the covered area includes the cracks that the splat fills.  -> BGR float image [H, W, 3], zeros where no source covers.
+    """
     H, W = size
-    order = sorted(range(len(srcs)), key=lambda q: np.linalg.norm(srcs[q][0][:3, 3] - target_cam[:3, 3]))
+    order = sorted(
+        range(len(srcs)), key=lambda q: np.linalg.norm(srcs[q][0][:3, 3] - target_cam[:3, 3])
+    )
     out = torch.zeros(3, H, W, device="cuda")
     done = torch.zeros(H, W, dtype=torch.bool, device="cuda")
     for rank, q in enumerate(order):
@@ -277,10 +454,18 @@ def render_layered(target_cam, srcs: list, K, size, hood_t, grow: int = 2, groun
         if ground_fill and len(srcs[q]) > 4 and srcs[q][4] is not None:
             D = ground_fill_depth(D, srcs[q][4], cam, target_cam, K)
         cover = F.max_pool2d(cover[None, None].float(), 2 * grow + 1, 1, grow)[0, 0] > 0
-        t = torch.from_numpy(np.ascontiguousarray(im[..., ::-1])).permute(2, 0, 1).float().cuda()[None] / 255.0
+        t = (
+            torch.from_numpy(np.ascontiguousarray(im[..., ::-1]))
+            .permute(2, 0, 1)
+            .float()
+            .cuda()[None]
+            / 255.0
+        )
         col = blend_at_depth(D, target_cam, [cam], t, K, src_masks=hood_t[None], mode="robust")
         if rank == 0:
-            out = col.clone()                                      # the nearest source everywhere, disocclusions stretched with its own background (scores better than inpainting them)
+            out = (
+                col.clone()
+            )  # the nearest source everywhere, disocclusions stretched with its own background (scores better than inpainting them)
             done = cover & (col.sum(0) > 0)
             continue
         take = cover & ~done & (col.sum(0) > 0)
@@ -290,10 +475,20 @@ def render_layered(target_cam, srcs: list, K, size, hood_t, grow: int = 2, groun
 
 
 @torch.no_grad()
-def ground_fill_depth(D: torch.Tensor, plane_src, src_cam: np.ndarray, target_cam: np.ndarray, K, far: float = 200.0, z_min: float = 1.5, z_max: float = 60.0) -> torch.Tensor:
+def ground_fill_depth(
+    D: torch.Tensor,
+    plane_src,
+    src_cam: np.ndarray,
+    target_cam: np.ndarray,
+    K,
+    far: float = 200.0,
+    z_min: float = 1.5,
+    z_max: float = 60.0,
+) -> torch.Tensor:
     """Pixels that no source surface reached are set to `far` by the splat.  In the lettering on the road (NTU frame 152, 2026-12-03) 91 % of the pixels had no surface: the road was rendered as if at infinity, no
     parallax, so the letters landed 9-22 px off and looked garbled.  A road pixel without depth lies on the ground plane: its depth is where its ray meets the road plane of the source, moved into the target
-    camera by the relative pose (X_s = R X_t + t, n_s.X_s = h_s  =>  n_t = R^T n_s, h_t = h_s - n_s.t).  Only pixels BELOW the plane's horizon in the target are filled; the sky and everything above stays far."""
+    camera by the relative pose (X_s = R X_t + t, n_s.X_s = h_s  =>  n_t = R^T n_s, h_t = h_s - n_s.t).  Only pixels BELOW the plane's horizon in the target are filled; the sky and everything above stays far.
+    """
     n_s, h_s = np.asarray(plane_src[0], np.float64), float(plane_src[1])
     rel = np.linalg.inv(src_cam) @ target_cam
     R, t = rel[:3, :3], rel[:3, 3]
@@ -301,9 +496,17 @@ def ground_fill_depth(D: torch.Tensor, plane_src, src_cam: np.ndarray, target_ca
     h_t = h_s - float(n_s @ t)
     H, W = D.shape
     dev = D.device
-    vs, us = torch.meshgrid(torch.arange(H, device=dev, dtype=torch.float32), torch.arange(W, device=dev, dtype=torch.float32), indexing="ij")
+    vs, us = torch.meshgrid(
+        torch.arange(H, device=dev, dtype=torch.float32),
+        torch.arange(W, device=dev, dtype=torch.float32),
+        indexing="ij",
+    )
     nt = torch.tensor(n_t, dtype=torch.float32, device=dev)
-    ndr = nt[0] * (us - float(K[0, 2])) / float(K[0, 0]) + nt[1] * (vs - float(K[1, 2])) / float(K[1, 1]) + nt[2]
+    ndr = (
+        nt[0] * (us - float(K[0, 2])) / float(K[0, 0])
+        + nt[1] * (vs - float(K[1, 2])) / float(K[1, 1])
+        + nt[2]
+    )
     zp = h_t / ndr.clamp_min(1e-6)
     fill = (D >= 0.9 * far) & (ndr > 0.04) & (zp > z_min) & (zp < z_max)
     return torch.where(fill, zp.to(D.dtype), D)

@@ -22,7 +22,19 @@ def _feats(img_bgr, mask_uint8):
     return _STATE["sift"].detectAndCompute(cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY), mask_uint8)
 
 
-def align_pose(target_img, init_cam, src_img, src_cam, src_depth, src_valid, K, mask_uint8=None, far=190.0, reproj_px=2.0, min_inliers=25):
+def align_pose(
+    target_img,
+    init_cam,
+    src_img,
+    src_cam,
+    src_depth,
+    src_valid,
+    K,
+    mask_uint8=None,
+    far=190.0,
+    reproj_px=2.0,
+    min_inliers=25,
+):
     """-> (world <- camera 4x4 of the target, inlier count) or (None, 0).  Cameras are OpenCV (x right, y down, z forward) world <- camera; src_depth is z in the source camera."""
     ks, ds = _feats(src_img, mask_uint8)
     kt, dt = _feats(target_img, mask_uint8)
@@ -39,11 +51,31 @@ def align_pose(target_img, init_cam, src_img, src_cam, src_depth, src_valid, K, 
     ok = (z < far) & src_valid[v, u]
     if ok.sum() < min_inliers + 5:
         return None, 0
-    rays = np.stack([(ps[ok, 0] - K[0, 2]) / K[0, 0], (ps[ok, 1] - K[1, 2]) / K[1, 1], np.ones(int(ok.sum()))], 1) * z[ok, None]
+    rays = (
+        np.stack(
+            [
+                (ps[ok, 0] - K[0, 2]) / K[0, 0],
+                (ps[ok, 1] - K[1, 2]) / K[1, 1],
+                np.ones(int(ok.sum())),
+            ],
+            1,
+        )
+        * z[ok, None]
+    )
     Xw = rays @ src_cam[:3, :3].T + src_cam[:3, 3]
     w2c0 = np.linalg.inv(init_cam)
     rv0, _ = cv2.Rodrigues(w2c0[:3, :3])
-    good, rv, tv, inl = cv2.solvePnPRansac(Xw, pt[ok], K, None, rv0, w2c0[:3, 3].copy(), useExtrinsicGuess=True, reprojectionError=reproj_px, iterationsCount=1000)
+    good, rv, tv, inl = cv2.solvePnPRansac(
+        Xw,
+        pt[ok],
+        K,
+        None,
+        rv0,
+        w2c0[:3, 3].copy(),
+        useExtrinsicGuess=True,
+        reprojectionError=reproj_px,
+        iterationsCount=1000,
+    )
     if not good or inl is None or len(inl) < min_inliers:
         return None, 0
     rv, tv = cv2.solvePnPRefineLM(Xw[inl[:, 0]], pt[ok][inl[:, 0]], K, None, rv, tv)
@@ -54,17 +86,25 @@ def align_pose(target_img, init_cam, src_img, src_cam, src_depth, src_valid, K, 
     return np.linalg.inv(w2c), int(len(inl))
 
 
-def refine_by_flow(render_bgr, target_bgr, depth, cam, K, valid=None, max_depth=60.0, n_pix=30000, seed=0):
+def refine_by_flow(
+    render_bgr, target_bgr, depth, cam, K, valid=None, max_depth=60.0, n_pix=30000, seed=0
+):
     """Direct refinement of a target pose from the residual motion between a rendering and the target photograph.
 
     PnP on SIFT matches is dominated by distant structure, which constrains translation weakly: measured (NTU loop2, 2026-12-03) the far field was registered to 1.1 px but the road in the foreground was still
     7 px off.  Here the dense flow (DIS) render -> photograph, together with the depth of the render (target camera frame), gives for each pixel the 3-D point X and where it should project; a robust 6-DoF
-    least squares (soft-L1) finds the correction T (old camera frame -> new camera frame, X_new = R X + t) with pi(T X) = x + flow.  -> (new world <- camera 4x4, residual median px after, before) or (None, ..)."""
+    least squares (soft-L1) finds the correction T (old camera frame -> new camera frame, X_new = R X + t) with pi(T X) = x + flow.  -> (new world <- camera 4x4, residual median px after, before) or (None, ..).
+    """
     from scipy.optimize import least_squares
 
     from core.rendering.flow_depth import dense_flow
 
-    g = lambda im: cv2.cvtColor((np.clip(im, 0, 1) * 255).astype(np.uint8) if im.dtype != np.uint8 else im, cv2.COLOR_BGR2GRAY)
+    def g(im):
+        return cv2.cvtColor(
+            (np.clip(im, 0, 1) * 255).astype(np.uint8) if im.dtype != np.uint8 else im,
+            cv2.COLOR_BGR2GRAY,
+        )
+
     fl = dense_flow(g(render_bgr), g(target_bgr))
     H, W = depth.shape
     vs, us = np.mgrid[0:H, 0:W]
@@ -76,7 +116,11 @@ def refine_by_flow(render_bgr, target_bgr, depth, cam, K, valid=None, max_depth=
     if len(idx) < 500:
         return None, np.nan, np.nan
     idx = np.random.default_rng(seed).choice(idx, min(n_pix, len(idx)), replace=False)
-    u, v, z = us.ravel()[idx].astype(np.float64), vs.ravel()[idx].astype(np.float64), depth.ravel()[idx].astype(np.float64)
+    u, v, z = (
+        us.ravel()[idx].astype(np.float64),
+        vs.ravel()[idx].astype(np.float64),
+        depth.ravel()[idx].astype(np.float64),
+    )
     X = np.stack([(u - K[0, 2]) / K[0, 0] * z, (v - K[1, 2]) / K[1, 1] * z, z], 1)
     tu, tv = u + fl.reshape(-1, 2)[idx, 0], v + fl.reshape(-1, 2)[idx, 1]
 
@@ -84,7 +128,9 @@ def refine_by_flow(render_bgr, target_bgr, depth, cam, K, valid=None, max_depth=
         R = cv2.Rodrigues(p[:3])[0]
         Y = X @ R.T + p[3:]
         zz = np.maximum(Y[:, 2], 1e-3)
-        return np.concatenate([K[0, 0] * Y[:, 0] / zz + K[0, 2] - tu, K[1, 1] * Y[:, 1] / zz + K[1, 2] - tv])
+        return np.concatenate(
+            [K[0, 0] * Y[:, 0] / zz + K[0, 2] - tu, K[1, 1] * Y[:, 1] / zz + K[1, 2] - tv]
+        )
 
     r0 = np.median(np.abs(res(np.zeros(6))))
     sol = least_squares(res, np.zeros(6), loss="soft_l1", f_scale=1.5, max_nfev=60)

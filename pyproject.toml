@@ -11,12 +11,17 @@ requires-python = ">=3.10,<3.11"
 [tool.ruff]
 line-length = 100
 target-version = "py310"
-exclude = ["extracted/upstream"]
+exclude = ["extracted/upstream", "figure_scripts", "scratchpad"]
+
+[tool.ruff.lint.per-file-ignores]
+# experiments/ are one-off analysis scripts written in a dense one-line style that produced the recorded results: they are not restyled or edited for lint (a rewrite could change a result); core/, adapters/, tests/ and scripts/ are linted and formatted in full
+"experiments/**" = ["E401", "E402", "E701", "E702", "E731", "E741", "F401", "F841", "F541"]
+"tests/**" = ["E402", "E701", "E702", "E731", "E741"]
 
 [tool.black]
 line-length = 100
 target-version = ["py310"]
-extend-exclude = "extracted/upstream"
+extend-exclude = "(extracted/upstream|experiments|figure_scripts|scratchpad)"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

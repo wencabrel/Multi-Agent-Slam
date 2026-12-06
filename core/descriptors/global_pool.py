@@ -21,15 +21,17 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
-IN_DIM = 128    # ClusterDescriptor output
+IN_DIM = 128  # ClusterDescriptor output
 N_CLUSTERS = 16  # ADR 0016
-OUT_DIM = 512    # GUIDELINE §6 (NetVLAD-style -> R^512)
+OUT_DIM = 512  # GUIDELINE §6 (NetVLAD-style -> R^512)
 
 
 class NetVLADPool(nn.Module):
     """[..., L, 128] cluster descriptors + [..., L] mask -> [..., 512] L2-normalised scan descriptor."""
 
-    def __init__(self, in_dim: int = IN_DIM, n_clusters: int = N_CLUSTERS, out_dim: int = OUT_DIM) -> None:
+    def __init__(
+        self, in_dim: int = IN_DIM, n_clusters: int = N_CLUSTERS, out_dim: int = OUT_DIM
+    ) -> None:
         super().__init__()
         if in_dim != IN_DIM:
             raise ValueError(f"in_dim must be {IN_DIM} (ClusterDescriptor out); got {in_dim}")
@@ -46,7 +48,9 @@ class NetVLADPool(nn.Module):
         if desc.shape[-1] != IN_DIM:
             raise ValueError(f"last dim of desc must be {IN_DIM}; got {tuple(desc.shape)}")
         if mask.shape != desc.shape[:-1]:
-            raise ValueError(f"mask shape {tuple(mask.shape)} must match desc.shape[:-1] {tuple(desc.shape[:-1])}")
+            raise ValueError(
+                f"mask shape {tuple(mask.shape)} must match desc.shape[:-1] {tuple(desc.shape[:-1])}"
+            )
         # Soft assignment [..., L, K]
         a = torch.softmax(self.assign(desc), dim=-1) * mask.unsqueeze(-1).to(desc.dtype)
         # VLAD residuals [..., L, K, D]
@@ -55,7 +59,7 @@ class NetVLADPool(nn.Module):
         v = (res * a.unsqueeze(-1)).sum(dim=-3)
         # Intra-normalise per cluster, flatten, L2
         v = F.normalize(v, dim=-1, eps=1e-12)
-        v = v.flatten(start_dim=-2)                      # [..., K*D]
+        v = v.flatten(start_dim=-2)  # [..., K*D]
         v = F.normalize(v, dim=-1, eps=1e-12)
         # Project to 512, final L2
         v = self.proj(v)

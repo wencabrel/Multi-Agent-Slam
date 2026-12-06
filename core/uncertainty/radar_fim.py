@@ -9,7 +9,7 @@ more keyframes counts for more.  `floor_m` keeps a cluster with few points from 
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 import numpy as np
 
@@ -17,20 +17,27 @@ import numpy as np
 @dataclass(frozen=True)
 class RadarNoise:
     """sigma (m) per RCS bin: edges has len(bins) + 1 entries; a point's bin is found on its RCS value; sigma_r along, sigma_t across the line of sight"""
+
     rcs_edges: tuple = (-np.inf, 18.8, 24.8, np.inf)
     sigma_r: tuple = (0.144, 0.104, 0.057)
     sigma_t: tuple = (0.185, 0.146, 0.091)
     floor_m: float = 0.05
 
     def at(self, rcs: np.ndarray):
-        b = np.clip(np.searchsorted(np.asarray(self.rcs_edges[1:-1]), rcs, side="right"), 0, len(self.sigma_r) - 1)
+        b = np.clip(
+            np.searchsorted(np.asarray(self.rcs_edges[1:-1]), rcs, side="right"),
+            0,
+            len(self.sigma_r) - 1,
+        )
         return np.asarray(self.sigma_r)[b], np.asarray(self.sigma_t)[b]
 
 
 UNIFORM = RadarNoise(sigma_r=(0.1, 0.1, 0.1), sigma_t=(0.1, 0.1, 0.1))
 
 
-def point_covariances(xyz: np.ndarray, rcs: np.ndarray, noise: RadarNoise = RadarNoise()) -> np.ndarray:
+def point_covariances(
+    xyz: np.ndarray, rcs: np.ndarray, noise: RadarNoise = RadarNoise()
+) -> np.ndarray:
     """[N, 3, 3] sensor-frame covariance of every point: line-of-sight noise sigma_r, cross noise sigma_t (RCS dependent)"""
     r = np.linalg.norm(xyz, axis=1, keepdims=True)
     u = xyz / np.maximum(r, 1e-9)
@@ -38,10 +45,14 @@ def point_covariances(xyz: np.ndarray, rcs: np.ndarray, noise: RadarNoise = Rada
     az /= np.maximum(np.linalg.norm(az, axis=1, keepdims=True), 1e-9)
     el = np.cross(u, az)
     sr, st = noise.at(rcs)
-    return (sr**2)[:, None, None] * u[:, :, None] * u[:, None, :] + (st**2)[:, None, None] * (az[:, :, None] * az[:, None, :] + el[:, :, None] * el[:, None, :])
+    return (sr**2)[:, None, None] * u[:, :, None] * u[:, None, :] + (st**2)[:, None, None] * (
+        az[:, :, None] * az[:, None, :] + el[:, :, None] * el[:, None, :]
+    )
 
 
-def cluster_covariance(point_cov_world: np.ndarray, persistence: float = 1.0, noise: RadarNoise = RadarNoise()) -> np.ndarray:
+def cluster_covariance(
+    point_cov_world: np.ndarray, persistence: float = 1.0, noise: RadarNoise = RadarNoise()
+) -> np.ndarray:
     """[3, 3] covariance of the centroid of N points with independent noise (world-frame point covariances), divided by the persistence, with a floor"""
     n = len(point_cov_world)
     cov = point_cov_world.sum(0) / (n * n) / max(persistence, 1e-6)

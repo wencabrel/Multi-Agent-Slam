@@ -54,8 +54,21 @@ def essential_rotation(img_a, img_b, K, mask_uint8, min_inliers: int = 40):
     return yaw, int(inl.sum())
 
 
-def build_image_rotation_edges(sessions, S, F_images, cameras_per_session, image_frames, max_dist_m: float = 5.0, max_head_deg: float = 20.0, step: int = 8,
-                                st: float = 10.0, sr_deg: float = 0.3, min_inliers: int = 40, K=None, mask_uint8=None):
+def build_image_rotation_edges(
+    sessions,
+    S,
+    F_images,
+    cameras_per_session,
+    image_frames,
+    max_dist_m: float = 5.0,
+    max_head_deg: float = 20.0,
+    step: int = 8,
+    st: float = 10.0,
+    sr_deg: float = 0.3,
+    min_inliers: int = 40,
+    K=None,
+    mask_uint8=None,
+):
     """sessions: ("loop1", "loop2", ...).  S: per-session dict (cf. ae.build) carrying the keyframe poses and the frame <-> keyframe mapping (`pose`, `t`).  F_images[s]: list of images (BGR uint8).
     cameras_per_session[s]: list of 4x4 world <- camera poses, same length as F_images[s].  image_frames[s]: the radar KEYFRAME INDEX for each image (how the image attaches to the fusion state).
     -> list of Edge in SE(2) with huge translation sigma and tight rotation sigma, suitable for `optimise_fields` as additional inter-session edges.
@@ -78,8 +91,20 @@ def build_image_rotation_edges(sessions, S, F_images, cameras_per_session, image
                 if len(cand) == 0:
                     continue
                 i = int(cand[np.argmin(d[cand])])
-                yaw, n_inl = essential_rotation(F_images[A][i], F_images[B][j], K, mask_uint8, min_inliers)
+                yaw, n_inl = essential_rotation(
+                    F_images[A][i], F_images[B][j], K, mask_uint8, min_inliers
+                )
                 if yaw is None:
                     continue
-                out.append(Edge(ia, int(image_frames[A][i]), ib, int(image_frames[B][j]), np.array([0.0, 0.0, yaw]), st, sr))
+                out.append(
+                    Edge(
+                        ia,
+                        int(image_frames[A][i]),
+                        ib,
+                        int(image_frames[B][j]),
+                        np.array([0.0, 0.0, yaw]),
+                        st,
+                        sr,
+                    )
+                )
     return out

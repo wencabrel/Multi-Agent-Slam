@@ -32,7 +32,9 @@ def test_pose_alignment_recovers_a_perturbed_target_pose():
     target = _wall_view(tex, src, true)
     src_img = _wall_view(tex, src, src)
     depth = np.full((480, 640), 6.0, np.float32)
-    init = _cam(-1.5, [1.4, 0.3, -0.5])               # about 1.6 m and 4.5 deg off, like the registered cross-session pose
+    init = _cam(
+        -1.5, [1.4, 0.3, -0.5]
+    )  # about 1.6 m and 4.5 deg off, like the registered cross-session pose
     got, n = align_pose(target, init, src_img, src, depth, np.ones((480, 640), bool), K)
     assert got is not None and n > 100
     assert np.linalg.norm(got[:3, 3] - true[:3, 3]) < 0.05
@@ -47,10 +49,14 @@ def test_flow_refinement_removes_a_small_residual_pose_error():
     tex = cv2.GaussianBlur((rng.random((480, 640, 3)) * 255).astype(np.uint8), (0, 0), 2.0)
     src = _cam(0, [0, 0, 0])
     true = _cam(1.0, [0.3, 0.05, 0.5])
-    off = _cam(1.0 + 0.5, [0.3 + 0.10, 0.05, 0.5 - 0.06])               # 0.12 m and 0.5 deg off: what PnP leaves behind
+    off = _cam(
+        1.0 + 0.5, [0.3 + 0.10, 0.05, 0.5 - 0.06]
+    )  # 0.12 m and 0.5 deg off: what PnP leaves behind
     target = _wall_view(tex, src, true)
     render = _wall_view(tex, src, off)
-    depth = np.full((480, 640), 6.0 - off[2, 3], np.float32)             # wall depth along the optical axis of the off camera (small tilt neglected by the test tolerance)
+    depth = np.full(
+        (480, 640), 6.0 - off[2, 3], np.float32
+    )  # wall depth along the optical axis of the off camera (small tilt neglected by the test tolerance)
     got, r1, r0 = refine_by_flow(render, target, depth, off, K)
     assert got is not None and r1 < r0
     assert np.linalg.norm(got[:3, 3] - true[:3, 3]) < 0.04

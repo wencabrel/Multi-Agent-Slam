@@ -27,12 +27,27 @@ def inv_sigmoid(x):
 def build_rotation(q):
     q = F.normalize(q, dim=1)
     r, x, y, z = q.unbind(1)
-    R = torch.stack([1 - 2 * (y * y + z * z), 2 * (x * y - r * z), 2 * (x * z + r * y), 2 * (x * y + r * z), 1 - 2 * (x * x + z * z), 2 * (y * z - r * x), 2 * (x * z - r * y), 2 * (y * z + r * x), 1 - 2 * (x * x + y * y)], 1)
+    R = torch.stack(
+        [
+            1 - 2 * (y * y + z * z),
+            2 * (x * y - r * z),
+            2 * (x * z + r * y),
+            2 * (x * y + r * z),
+            1 - 2 * (x * x + z * z),
+            2 * (y * z - r * x),
+            2 * (x * z - r * y),
+            2 * (y * z + r * x),
+            1 - 2 * (x * x + y * y),
+        ],
+        1,
+    )
     return R.reshape(-1, 3, 3)
 
 
 def _gauss_window(size=11, sigma=1.5, ch=3, device="cuda"):
-    g = torch.tensor([math.exp(-((x - size // 2) ** 2) / (2 * sigma**2)) for x in range(size)], device=device)
+    g = torch.tensor(
+        [math.exp(-((x - size // 2) ** 2) / (2 * sigma**2)) for x in range(size)], device=device
+    )
     g = (g / g.sum())[:, None]
     w = (g @ g.T)[None, None]
     return w.expand(ch, 1, size, size).contiguous()
@@ -42,16 +57,27 @@ def ssim(a, b, size=11):
     """a, b [3, H, W] in [0, 1]."""
     a, b = a[None], b[None]
     w = _gauss_window(size, 1.5, a.shape[1], a.device)
-    mu1, mu2 = F.conv2d(a, w, padding=size // 2, groups=a.shape[1]), F.conv2d(b, w, padding=size // 2, groups=a.shape[1])
+    mu1, mu2 = F.conv2d(a, w, padding=size // 2, groups=a.shape[1]), F.conv2d(
+        b, w, padding=size // 2, groups=a.shape[1]
+    )
     s11 = F.conv2d(a * a, w, padding=size // 2, groups=a.shape[1]) - mu1**2
     s22 = F.conv2d(b * b, w, padding=size // 2, groups=a.shape[1]) - mu2**2
     s12 = F.conv2d(a * b, w, padding=size // 2, groups=a.shape[1]) - mu1 * mu2
     c1, c2 = 0.01**2, 0.03**2
-    return (((2 * mu1 * mu2 + c1) * (2 * s12 + c2)) / ((mu1**2 + mu2**2 + c1) * (s11 + s22 + c2))).mean()
+    return (
+        ((2 * mu1 * mu2 + c1) * (2 * s12 + c2)) / ((mu1**2 + mu2**2 + c1) * (s11 + s22 + c2))
+    ).mean()
 
 
 class GaussianModel:
-    def __init__(self, xyz: np.ndarray, rgb: np.ndarray, extent: float, device="cuda", init_opacity: np.ndarray | None = None):
+    def __init__(
+        self,
+        xyz: np.ndarray,
+        rgb: np.ndarray,
+        extent: float,
+        device="cuda",
+        init_opacity: np.ndarray | None = None,
+    ):
         """init_opacity: [N] float in (0, 1), per-Gaussian initial opacity (from a physical prior, e.g. radar power).  If None, all 0.1 (3DGS default)."""
         from simple_knn._C import distCUDA2
 
@@ -59,7 +85,9 @@ class GaussianModel:
         p = torch.tensor(xyz, dtype=torch.float32, device=device)
         d2 = torch.clamp_min(distCUDA2(p), 1e-7)
         self.xyz = p.requires_grad_(True)
-        self.f_dc = ((torch.tensor(rgb, dtype=torch.float32, device=device) - 0.5) / C0).requires_grad_(True)
+        self.f_dc = (
+            (torch.tensor(rgb, dtype=torch.float32, device=device) - 0.5) / C0
+        ).requires_grad_(True)
         self.scaling = torch.log(torch.sqrt(d2))[:, None].repeat(1, 3).requires_grad_(True)
         rot = torch.zeros(len(p), 4, device=device)
         rot[:, 0] = 1
@@ -67,7 +95,9 @@ class GaussianModel:
         if init_opacity is None:
             o = 0.1 * torch.ones(len(p), 1, device=device)
         else:
-            o = torch.tensor(init_opacity.astype(np.float32), device=device).clamp(0.01, 0.99)[:, None]
+            o = torch.tensor(init_opacity.astype(np.float32), device=device).clamp(0.01, 0.99)[
+                :, None
+            ]
         self.opacity = inv_sigmoid(o).requires_grad_(True)
         # paper's resplit hyperparameters (Super4DR Sec. IV-B2): M offsets per seed, scale decayed by alpha; percent_dense_cap bounds the spatial sigma so a Gaussian in a sparse region does not spray very far.
         self.resplit_M = 2
@@ -93,7 +123,11 @@ class GaussianModel:
 
     def update_lr(self, it, total):
         t = min(it / total, 1.0)
-        lr = 0.0 if self.xyz_lr0 == 0.0 else math.exp(math.log(self.xyz_lr0) * (1 - t) + math.log(self.xyz_lr1) * t)
+        lr = (
+            0.0
+            if self.xyz_lr0 == 0.0
+            else math.exp(math.log(self.xyz_lr0) * (1 - t) + math.log(self.xyz_lr1) * t)
+        )
         for g in self.opt.param_groups:
             if g["name"] == "xyz":
                 g["lr"] = lr
@@ -139,7 +173,9 @@ class GaussianModel:
         self.grad_accum[visible] += torch.norm(viewspace_grad[visible, :2], dim=-1, keepdim=True)
         self.denom[visible] += 1
 
-    def densify_and_prune(self, grad_thresh=5e-4, min_opacity=0.005, percent_dense=0.01, max_gaussians=6_000_000):
+    def densify_and_prune(
+        self, grad_thresh=5e-4, min_opacity=0.005, percent_dense=0.01, max_gaussians=6_000_000
+    ):
         grads = self.grad_accum / self.denom.clamp_min(1)
         grads[grads.isnan()] = 0.0
         scale_max = torch.exp(self.scaling).max(1).values
@@ -149,34 +185,56 @@ class GaussianModel:
             # clone small, split large
             clone = sel & (scale_max <= percent_dense * self.extent)
             split = sel & (scale_max > percent_dense * self.extent)
-            ext = {"xyz": self.xyz[clone].detach(), "f_dc": self.f_dc[clone].detach(), "opacity": self.opacity[clone].detach(), "scaling": self.scaling[clone].detach(), "rotation": self.rotation[clone].detach()}
+            ext = {
+                "xyz": self.xyz[clone].detach(),
+                "f_dc": self.f_dc[clone].detach(),
+                "opacity": self.opacity[clone].detach(),
+                "scaling": self.scaling[clone].detach(),
+                "rotation": self.rotation[clone].detach(),
+            }
             if split.any():
                 # Super4DR Sec. IV-B2 Eq. 26-27 (geometry-aware resplit): offsets ~ N(0, spatial_scale) using the distance to the nearest Gaussian, NOT the visual-scale that gradient-split uses.
                 # The 3DGS offset ~ N(0, visual_scale) puts the new centres off the physical surface (measured: precision 0.44 -> 0.29 on cp).  Scale decayed by alpha (not 1 / 1.6).
                 from scipy.spatial import cKDTree
+
                 xyz_np = self.xyz.detach().cpu().numpy()
                 sel_idx = torch.nonzero(split).squeeze(1).cpu().numpy()
                 d_nn, _ = cKDTree(xyz_np).query(xyz_np[sel_idx], k=2)
-                spatial = torch.tensor(d_nn[:, 1], dtype=torch.float32, device=self.device).clamp(min=1e-3, max=self.percent_dense_cap * self.extent)
+                spatial = torch.tensor(d_nn[:, 1], dtype=torch.float32, device=self.device).clamp(
+                    min=1e-3, max=self.percent_dense_cap * self.extent
+                )
                 M, alpha = self.resplit_M, self.resplit_alpha
-                s_sp = spatial.repeat(M)[:, None].expand(-1, 3)                            # [M*I, 3] isotropic sigma = spatial scale
+                s_sp = spatial.repeat(M)[:, None].expand(
+                    -1, 3
+                )  # [M*I, 3] isotropic sigma = spatial scale
                 R = build_rotation(self.rotation[split].detach()).repeat(M, 1, 1)
                 off = (R @ (torch.randn_like(s_sp) * s_sp)[..., None])[..., 0]
                 old_sc = torch.exp(self.scaling[split].detach()).repeat(M, 1)
                 ext["xyz"] = torch.cat([ext["xyz"], self.xyz[split].detach().repeat(M, 1) + off])
                 ext["f_dc"] = torch.cat([ext["f_dc"], self.f_dc[split].detach().repeat(M, 1)])
-                ext["opacity"] = torch.cat([ext["opacity"], self.opacity[split].detach().repeat(M, 1)])
+                ext["opacity"] = torch.cat(
+                    [ext["opacity"], self.opacity[split].detach().repeat(M, 1)]
+                )
                 ext["scaling"] = torch.cat([ext["scaling"], torch.log(alpha * old_sc)])
-                ext["rotation"] = torch.cat([ext["rotation"], self.rotation[split].detach().repeat(M, 1)])
+                ext["rotation"] = torch.cat(
+                    [ext["rotation"], self.rotation[split].detach().repeat(M, 1)]
+                )
             n_split_remove = split
             if len(ext["xyz"]):
                 self._extend_opt(ext)
-            rm = torch.cat([n_split_remove, torch.zeros(len(self.xyz) - n0, dtype=torch.bool, device=self.device)])
+            rm = torch.cat(
+                [
+                    n_split_remove,
+                    torch.zeros(len(self.xyz) - n0, dtype=torch.bool, device=self.device),
+                ]
+            )
             keep = ~rm
             if (~keep).any():
                 self._prune_opt(keep)
         # prune
-        prune = (torch.sigmoid(self.opacity).squeeze() < min_opacity) | (torch.exp(self.scaling).max(1).values > 0.1 * self.extent)
+        prune = (torch.sigmoid(self.opacity).squeeze() < min_opacity) | (
+            torch.exp(self.scaling).max(1).values > 0.1 * self.extent
+        )
         if prune.any():
             self._prune_opt(~prune)
         n = len(self.xyz)
@@ -187,7 +245,8 @@ class GaussianModel:
     def interpolate(self, opacity_thresh=0.3, k=4, dmax=0.6, min_gap=0.12, max_new=150_000):
         """geometry-aware densification (Super4DR Sec. IV-B2, Eq. 28-29): for each opaque Gaussian, its k nearest opaque neighbours within dmax; a new Gaussian at the mean of the neighbours, colour
         interpolated with inverse-distance weights, scale = mean neighbour distance, opacity 0.1, identity rotation.  Placement follows the local geometry, not the rendering gradient (which put the
-        gradient-split Gaussians off the surface: precision 0.41 -> 0.29 in the stage-1 baseline).  New centres closer than min_gap to an existing centre are dropped (no redundant points)."""
+        gradient-split Gaussians off the surface: precision 0.41 -> 0.29 in the stage-1 baseline).  New centres closer than min_gap to an existing centre are dropped (no redundant points).
+        """
         from scipy.spatial import cKDTree
 
         op = torch.sigmoid(self.opacity).squeeze()
@@ -200,7 +259,7 @@ class GaussianModel:
         ok = d.max(1) <= dmax
         if ok.sum() == 0:
             return 0
-        Pn = P[nb[ok]]                                              # [M, k, 3]
+        Pn = P[nb[ok]]  # [M, k, 3]
         new = Pn.mean(1)
         w = 1.0 / np.maximum(d[ok], 1e-3)
         w = w / w.sum(1, keepdims=True)
@@ -217,9 +276,17 @@ class GaussianModel:
         dev = self.device
         rot = torch.zeros(len(new), 4, device=dev)
         rot[:, 0] = 1
-        self._extend_opt({
-            "xyz": torch.tensor(new, dtype=torch.float32, device=dev), "f_dc": torch.tensor(col, dtype=torch.float32, device=dev),
-            "opacity": inv_sigmoid(0.1 * torch.ones(len(new), 1, device=dev)), "scaling": torch.log(torch.tensor(sc, dtype=torch.float32, device=dev))[:, None].repeat(1, 3), "rotation": rot})
+        self._extend_opt(
+            {
+                "xyz": torch.tensor(new, dtype=torch.float32, device=dev),
+                "f_dc": torch.tensor(col, dtype=torch.float32, device=dev),
+                "opacity": inv_sigmoid(0.1 * torch.ones(len(new), 1, device=dev)),
+                "scaling": torch.log(torch.tensor(sc, dtype=torch.float32, device=dev))[
+                    :, None
+                ].repeat(1, 3),
+                "rotation": rot,
+            }
+        )
         n = len(self.xyz)
         self.grad_accum = torch.zeros(n, 1, device=dev)
         self.denom = torch.zeros(n, 1, device=dev)
@@ -244,7 +311,9 @@ class GaussianModel:
         return int(drop.sum())
 
     @torch.no_grad()
-    def prune_sky_floaters(self, cams_data, sky_masks, min_views: int = 3, sky_hit_ratio: float = 0.7):
+    def prune_sky_floaters(
+        self, cams_data, sky_masks, min_views: int = 3, sky_hit_ratio: float = 0.7
+    ):
         """Super4DR sky-floater decoupling (own compact variant).
 
         For each Gaussian, project its centre into each camera.  If it falls inside the sky mask of that view, count it as a "sky hit"; if it falls inside the image at all (whatever class), count it as "seen".
@@ -254,13 +323,12 @@ class GaussianModel:
         -> number of Gaussians pruned.
         """
         xyz = self.xyz.detach()
-        N = len(cams_data)
         seen = torch.zeros(len(xyz), dtype=torch.int32, device=self.device)
         in_sky = torch.zeros(len(xyz), dtype=torch.int32, device=self.device)
         for (wv, K, W, H), msk in zip(cams_data, sky_masks):
             # world_view in the rasterizer convention is w2c^T (we store it that way); recover w2c then project
-            w2c = wv.T                                                   # [4,4]
-            Xc = xyz @ w2c[:3, :3].T + w2c[:3, 3]                        # [N, 3] in the camera frame
+            w2c = wv.T  # [4,4]
+            Xc = xyz @ w2c[:3, :3].T + w2c[:3, 3]  # [N, 3] in the camera frame
             z = Xc[:, 2]
             u = Xc[:, 0] / z.clamp_min(1e-3) * float(K[0, 0]) + float(K[0, 2])
             v = Xc[:, 1] / z.clamp_min(1e-3) * float(K[1, 1]) + float(K[1, 2])
@@ -281,7 +349,8 @@ class GaussianModel:
     @torch.no_grad()
     def limit_anisotropy(self, max_ratio: float) -> None:
         """Hard limit: the longest axis of every Gaussian is at most max_ratio times its shortest axis (the short axes are raised; the longest is untouched).  Needle-like Gaussians stretched along a
-        viewing ray fit one view and smear in every other: streaks and radial fans in the renders of novel views."""
+        viewing ray fit one view and smear in every other: streaks and radial fans in the renders of novel views.
+        """
         floor = self.scaling.max(1, keepdim=True).values - float(np.log(max_ratio))
         self.scaling.copy_(torch.maximum(self.scaling, floor))
 
@@ -300,7 +369,12 @@ class GaussianModel:
         return int(drop.sum())
 
     def reset_opacity(self):
-        new = inv_sigmoid(torch.clamp_max(torch.sigmoid(self.opacity), 0.01)).detach().clone().requires_grad_(True)
+        new = (
+            inv_sigmoid(torch.clamp_max(torch.sigmoid(self.opacity), 0.01))
+            .detach()
+            .clone()
+            .requires_grad_(True)
+        )
         self._replace("opacity", new)
         for g in self.opt.param_groups:
             if g["name"] == "opacity":
@@ -315,30 +389,71 @@ class GaussianModel:
         from diff_gaussian_rasterization import GaussianRasterizationSettings, GaussianRasterizer
 
         bg = torch.zeros(3, device=self.device) if bg is None else bg
-        sett = GaussianRasterizationSettings(image_height=cam["H"], image_width=cam["W"], tanfovx=cam["tanx"], tanfovy=cam["tany"], bg=bg, scale_modifier=1.0, viewmatrix=cam["world_view"],
-                                             projmatrix=cam["full_proj"], sh_degree=0, campos=cam["center"], prefiltered=False, debug=False)
+        sett = GaussianRasterizationSettings(
+            image_height=cam["H"],
+            image_width=cam["W"],
+            tanfovx=cam["tanx"],
+            tanfovy=cam["tany"],
+            bg=bg,
+            scale_modifier=1.0,
+            viewmatrix=cam["world_view"],
+            projmatrix=cam["full_proj"],
+            sh_degree=0,
+            campos=cam["center"],
+            prefiltered=False,
+            debug=False,
+        )
         screen = torch.zeros_like(self.xyz, requires_grad=True) + 0
         try:
             screen.retain_grad()
         except Exception:
             pass
-        img, radii = GaussianRasterizer(sett)(means3D=self.xyz, means2D=screen, shs=self.f_dc[:, None, :], colors_precomp=None, opacities=torch.sigmoid(self.opacity),
-                                              scales=torch.exp(self.scaling), rotations=F.normalize(self.rotation), cov3D_precomp=None)
+        img, radii = GaussianRasterizer(sett)(
+            means3D=self.xyz,
+            means2D=screen,
+            shs=self.f_dc[:, None, :],
+            colors_precomp=None,
+            opacities=torch.sigmoid(self.opacity),
+            scales=torch.exp(self.scaling),
+            rotations=F.normalize(self.rotation),
+            cov3D_precomp=None,
+        )
         return img, radii, screen
 
     def render_depth(self, cam):
         """Differentiable depth render in ONE rasterizer pass: the camera-space z of each Gaussian goes in colour channel 0, a constant 1 in channel 1 (the accumulated opacity), so
-        depth = channel0 / channel1 is the alpha-weighted depth of the surface at the pixel.  -> (depth [1, H, W], alpha [1, H, W]).  Gradients flow to the Gaussian centres, opacities and scales."""
+        depth = channel0 / channel1 is the alpha-weighted depth of the surface at the pixel.  -> (depth [1, H, W], alpha [1, H, W]).  Gradients flow to the Gaussian centres, opacities and scales.
+        """
         from diff_gaussian_rasterization import GaussianRasterizationSettings, GaussianRasterizer
 
-        w2c = cam["world_view"].T                                                    # rasterizer convention: world_view = w2c^T
+        w2c = cam["world_view"].T  # rasterizer convention: world_view = w2c^T
         z = (self.xyz @ w2c[:3, :3].T + w2c[:3, 3])[:, 2:3]
         cols = torch.cat([z, torch.ones_like(z), torch.zeros_like(z)], 1)
-        sett = GaussianRasterizationSettings(image_height=cam["H"], image_width=cam["W"], tanfovx=cam["tanx"], tanfovy=cam["tany"], bg=torch.zeros(3, device=self.device), scale_modifier=1.0,
-                                             viewmatrix=cam["world_view"], projmatrix=cam["full_proj"], sh_degree=0, campos=cam["center"], prefiltered=False, debug=False)
+        sett = GaussianRasterizationSettings(
+            image_height=cam["H"],
+            image_width=cam["W"],
+            tanfovx=cam["tanx"],
+            tanfovy=cam["tany"],
+            bg=torch.zeros(3, device=self.device),
+            scale_modifier=1.0,
+            viewmatrix=cam["world_view"],
+            projmatrix=cam["full_proj"],
+            sh_degree=0,
+            campos=cam["center"],
+            prefiltered=False,
+            debug=False,
+        )
         screen = torch.zeros_like(self.xyz, requires_grad=True)
-        img, _ = GaussianRasterizer(sett)(means3D=self.xyz, means2D=screen, shs=None, colors_precomp=cols, opacities=torch.sigmoid(self.opacity), scales=torch.exp(self.scaling),
-                                          rotations=F.normalize(self.rotation), cov3D_precomp=None)
+        img, _ = GaussianRasterizer(sett)(
+            means3D=self.xyz,
+            means2D=screen,
+            shs=None,
+            colors_precomp=cols,
+            opacities=torch.sigmoid(self.opacity),
+            scales=torch.exp(self.scaling),
+            rotations=F.normalize(self.rotation),
+            cov3D_precomp=None,
+        )
         alpha = img[1:2]
         return img[0:1] / alpha.clamp_min(1e-4), alpha
 
@@ -347,10 +462,30 @@ class GaussianModel:
         """[1, H, W] accumulated opacity of the Gaussians at every pixel (1 - transmittance): white colours on a black background."""
         from diff_gaussian_rasterization import GaussianRasterizationSettings, GaussianRasterizer
 
-        sett = GaussianRasterizationSettings(image_height=cam["H"], image_width=cam["W"], tanfovx=cam["tanx"], tanfovy=cam["tany"], bg=torch.zeros(3, device=self.device), scale_modifier=1.0,
-                                             viewmatrix=cam["world_view"], projmatrix=cam["full_proj"], sh_degree=0, campos=cam["center"], prefiltered=False, debug=False)
-        img, _ = GaussianRasterizer(sett)(means3D=self.xyz, means2D=torch.zeros_like(self.xyz), shs=None, colors_precomp=torch.ones(len(self.xyz), 3, device=self.device),
-                                          opacities=torch.sigmoid(self.opacity), scales=torch.exp(self.scaling), rotations=F.normalize(self.rotation), cov3D_precomp=None)
+        sett = GaussianRasterizationSettings(
+            image_height=cam["H"],
+            image_width=cam["W"],
+            tanfovx=cam["tanx"],
+            tanfovy=cam["tany"],
+            bg=torch.zeros(3, device=self.device),
+            scale_modifier=1.0,
+            viewmatrix=cam["world_view"],
+            projmatrix=cam["full_proj"],
+            sh_degree=0,
+            campos=cam["center"],
+            prefiltered=False,
+            debug=False,
+        )
+        img, _ = GaussianRasterizer(sett)(
+            means3D=self.xyz,
+            means2D=torch.zeros_like(self.xyz),
+            shs=None,
+            colors_precomp=torch.ones(len(self.xyz), 3, device=self.device),
+            opacities=torch.sigmoid(self.opacity),
+            scales=torch.exp(self.scaling),
+            rotations=F.normalize(self.rotation),
+            cov3D_precomp=None,
+        )
         return img[:1]
 
     def centres(self, min_opacity=0.05):
