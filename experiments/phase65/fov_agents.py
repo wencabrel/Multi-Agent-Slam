@@ -37,6 +37,15 @@ def sector_masks(az_deg: np.ndarray, fov_a, fov_b, rng) -> tuple[np.ndarray, np.
     return ina & ~(both & ~to_a), inb & ~(both & to_a)
 
 
+def time_masks(frame_of_point: np.ndarray, n_frames: int, span_a, span_b, rng):
+    """pseudo-agents that drive DIFFERENT parts of the run: A keeps the frames in span_a, B the frames in span_b (fractions of the run); a point of a frame in both spans goes to ONE of them at random"""
+    ina = (frame_of_point >= span_a[0] * n_frames) & (frame_of_point < span_a[1] * n_frames)
+    inb = (frame_of_point >= span_b[0] * n_frames) & (frame_of_point < span_b[1] * n_frames)
+    both = ina & inb
+    to_a = rng.random(len(frame_of_point)) < 0.5
+    return ina & ~(both & ~to_a), inb & ~(both & to_a)
+
+
 def agent_velocity(radar, mask, velocity: str = "prior"):
     """the agent's own Doppler ego-velocity from its sector alone (frames with fewer than 8 points of the sector are holes); velocity = "prior": the ground-robot prior of radar_inertial_odometry.ego_velocities_prior"""
     xyz, vel, off = radar["xyz"], radar["velocity"], radar["offsets"]
@@ -69,6 +78,8 @@ def main() -> None:
     ap.add_argument("--seq", required=True)
     ap.add_argument("--fov-a", type=float, nargs=2, default=(-90.0, 20.0))
     ap.add_argument("--fov-b", type=float, nargs=2, default=(-20.0, 90.0))
+    ap.add_argument("--span-a", type=float, nargs=2, default=None, help="time-chunk agents (Phase 7): A keeps the frames in this fraction of the run, B --span-b; replaces the azimuth sectors; points of frames in both are split at random")
+    ap.add_argument("--span-b", type=float, nargs=2, default=None)
     ap.add_argument("--velocity", choices=("free", "prior"), default="prior", help="Doppler ego-velocity estimator of each agent (default: the ground-robot prior)")
     ap.add_argument("--mount-tilt", choices=("none", "pitch"), default="pitch", help="radar mounting pitch relative to the IMU, estimated by each agent (radar_inertial_odometry.estimate_mount_pitch)")
     ap.add_argument("--b-offset", type=float, nargs=3, default=(1.3, 40.0, -25.0), help="rotation (rad) and translation (m) that move agent B's odometry frame: its frame is NOT the identity")
@@ -83,8 +94,17 @@ def main() -> None:
     rng = np.random.default_rng(0)
     raw_az = np.degrees(np.arctan2(radar["xyz"][:, 1], radar["xyz"][:, 0]))
     cache_az = np.degrees(np.arctan2(c["pts"][:, 1], c["pts"][:, 0]))
-    raw_masks = dict(zip("AB", sector_masks(raw_az, a.fov_a, a.fov_b, rng)))
-    cache_masks = dict(zip("AB", sector_masks(cache_az, a.fov_a, a.fov_b, rng)))
+    if a.span_a is not None:
+        nF = len(t)
+        fr_raw = np.repeat(np.arange(nF), np.diff(radar["offsets"]))
+        fr_cache = np.repeat(np.arange(nF), np.diff(c["offsets"]))
+        raw_masks = dict(zip("AB", time_masks(fr_raw, nF, a.span_a, a.span_b, rng)))
+        cache_masks = dict(zip("AB", time_masks(fr_cache, nF, a.span_a, a.span_b, rng)))
+        frame_range = {"A": (int(a.span_a[0] * nF), int(a.span_a[1] * nF)), "B": (int(a.span_b[0] * nF), int(a.span_b[1] * nF))}
+    else:
+        raw_masks = dict(zip("AB", sector_masks(raw_az, a.fov_a, a.fov_b, rng)))
+        cache_masks = dict(zip("AB", sector_masks(cache_az, a.fov_a, a.fov_b, rng)))
+        frame_range = {"A": (0, len(t)), "B": (0, len(t))}
     ti = imu["imu_t"]
     R_ahrs = Slerp(ti, Rot.from_quat(imu["imu_q"]))(np.clip(t, ti[0], ti[-1])).as_matrix() @ rio.R_IC
     off = c["offsets"]
@@ -95,20 +115,25 @@ def main() -> None:
         cnt = np.add.reduceat(mk.astype(np.int64), off[:-1]) if len(mk) else np.zeros(len(t), np.int64)
         cnt[np.diff(off) == 0] = 0
         offs = np.concatenate([[0], np.cumsum(cnt)])
-        static = [pts[offs[f] : offs[f + 1], :3].astype(float) for f in range(len(t))]
-        v = agent_velocity(radar, raw_masks[name], a.velocity)
-        b, _ = rio.estimate_gyro_bias(imu, t, v, static, R_ahrs)
-        tilt = rio._rz(-np.arctan2(R_ahrs[:, 1, 0], R_ahrs[:, 0, 0])) @ R_ahrs
-        R = rio._rz(rio.gyro_heading(imu, t, R_ahrs, np.radians(b))) @ tilt
+        f0, f1 = frame_range[name]                                 # the agent's own frames (the whole run for the azimuth-sector agents)
+        static = [pts[offs[f] : offs[f + 1], :3].astype(float) for f in range(f0, f1)]
+        ta, Ra = t[f0:f1], R_ahrs[f0:f1]
+        v = agent_velocity(radar, raw_masks[name], a.velocity)[f0:f1]
+        b, _ = rio.estimate_gyro_bias(imu, ta, v, static, Ra)
+        tilt = rio._rz(-np.arctan2(Ra[:, 1, 0], Ra[:, 0, 0])) @ Ra
+        R = rio._rz(rio.gyro_heading(imu, ta, Ra, np.radians(b))) @ tilt
         pitch = rio.estimate_mount_pitch(R, v) if a.mount_tilt == "pitch" else 0.0       # this agent's own estimate of the radar mounting pitch (radar + IMU only)
         R = rio.apply_mount_pitch(R, pitch)
-        p = rio.integrate(R, v, t)
+        p = rio.integrate(R, v, ta)
         if name == "B":                                           # arbitrary rigid motion of B's frame
             phi, tx, ty = a.b_offset
             Rz = np.array([[np.cos(phi), -np.sin(phi), 0.0], [np.sin(phi), np.cos(phi), 0.0], [0.0, 0.0, 1.0]])
             R = np.einsum("ij,njk->nik", Rz, R)
             p = p @ Rz.T + np.array([tx, ty, 0.0])
-        np.savez(a.out / f"superdr_{a.seq}_{name}_ro.npz", pts=pts, offsets=offs, R=R, p=p, t=t, v=v)
+        pts_a, offs_a = pts[offs[f0] : offs[f1]], offs[f0 : f1 + 1] - offs[f0]
+        np.savez(a.out / f"superdr_{a.seq}_{name}_ro.npz", pts=pts_a, offsets=offs_a, R=R, p=p, t=ta, v=v)
+        pts = pts_a
+        t_keep = ta
         info[name] = {"points_kept": int(len(pts)), "share_of_static_points": round(len(pts) / len(c["pts"]), 3), "gyro_z_bias_deg_s": round(b, 4), "path_m": round(float(np.linalg.norm(np.diff(p[:, :2], axis=0), axis=1).sum()), 1),
                       "speed_median_mps": round(float(np.median(np.linalg.norm(v, axis=1))), 2), "mount_pitch_deg": round(float(np.degrees(pitch)), 2)}
     print(json.dumps(info))
