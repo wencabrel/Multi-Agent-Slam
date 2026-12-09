@@ -45,6 +45,8 @@ async function load() {
   if (window.__sceneSel) $("#scene-name").replaceWith(window.__sceneSel); else $("#scene-name").textContent = `${man.scene}`;
   D.ref = new Float32Array(await getBuf(BASE + man.reference_map.file));
   D.refBirth = man.reference_map.birth_file ? new Float32Array(await getBuf(BASE + man.reference_map.birth_file)) : null;   // scenes whose LiDAR map is revealed as it is seen
+  D.refRgb = man.reference_map.rgb_file ? new Uint8Array(await getBuf(BASE + man.reference_map.rgb_file)) : null;   // LiDAR map coloured by the RGB camera
+  if (D.refRgb) { const o = document.createElement("option"); o.value = "2"; o.textContent = "Camera colour"; o.selected = true; $("#lcmode").appendChild(o); common.uLMode.value = 2; }
   for (const [i, s] of man.sessions.entries()) {
     const o = { meta: s, n: s.frames };
     const bufs = await Promise.all(FILES.map(f => getBuf(`${BASE}${s.dir}/${f}.f32`)));
@@ -69,9 +71,10 @@ const w2t = (x, y, z) => new THREE.Vector3(x, z, -y);
 const common = { uStage: { value: 0 }, uTime: { value: 0 }, uSize: { value: 2.6 }, uPx: { value: 1 }, uMode: { value: 0 }, uAgeMax: { value: 120 }, uFreshK: { value: .15 },
                  uScale: { value: 130 }, uGround: { value: 0 }, uHRange: { value: 12 }, uLMode: { value: 1 }, uFrame: { value: 0 }, uPre: { value: 0 } };
 const VS = `
-attribute vec3 aPlaced; attribute vec3 aFused; attribute float aBirth; attribute float aCls;
+attribute vec3 aPlaced; attribute vec3 aFused; attribute float aBirth; attribute float aCls; attribute vec4 aRgb;
 uniform float uStage,uTime,uSize,uPx,uMode,uAgeMax,uFreshK,uScale,uGround,uHRange,uKind,uOpacity,uLMode,uFrame,uPre; uniform vec3 uColor;
 varying vec3 vCol; varying float vA;
+vec3 vivid(vec3 c){float l=dot(c,vec3(.299,.587,.114)); c=mix(vec3(l),c,1.9); return clamp(pow(c,vec3(.75))*1.15,0.,1.);}
 vec3 ramp(float h){h=clamp(h,0.0,1.0);vec3 a=vec3(.15,.35,.95),b=vec3(.10,.75,.55),c=vec3(.95,.65,.10),d=vec3(.90,.15,.20);
   return h<.33?mix(a,b,h/.33):(h<.66?mix(b,c,(h-.33)/.33):mix(c,d,(h-.66)/.34));}
 void main(){
@@ -84,11 +87,11 @@ void main(){
     col=uColor;
     if(uMode>1.5) col=ramp(h); else if(uMode>.5) col=mix(vec3(.30,.92,.46),vec3(.30,.30,.34),clamp(age/uAgeMax,0.,1.));
     col=mix(col,vec3(1.0),fresh*.35); a*=mix(.95,.5,clamp(age/uAgeMax,0.,1.));
-  } else if(uKind<1.5){ col=uLMode>.5 ? ramp(h)*.9 : vec3(.56,.63,.76)*(.5+.5*clamp(h,0.,1.)); }
+  } else if(uKind<1.5){ col=uLMode>1.5 ? (aRgb.a>.5 ? vivid(aRgb.rgb) : vec3(.20,.23,.30)) : uLMode>.5 ? ramp(h)*.9 : vec3(.56,.63,.76)*(.5+.5*clamp(h,0.,1.)); }
   else { col=(uFrame>.5 && uLMode>.5) ? ramp(h) : vec3(1.0,.78,.30);
     if(aCls>.5){ col = aCls<1.5?vec3(.96,.72,.24):(aCls<2.5?vec3(1.0,.36,.54):(aCls<3.5?vec3(.38,.90,.63):(aCls<4.5?vec3(.71,.55,1.0):vec3(.9,.93,.97)))); } }
   vCol=col; vA=a;
-  float size=uKind<.5?uSize*(1.0+fresh*1.0):(uKind<1.5?uSize*.55:(aCls>.5?uSize*1.6:uSize*.9));
+  float size=uKind<.5?uSize*(1.0+fresh*1.0):(uKind<1.5?uSize*(uLMode>1.5?.9:.55):(aCls>.5?uSize*1.6:uSize*.9));
   gl_PointSize=clamp(size*uPx*(uScale/-mv.z),1.0,9.0*uPx);
 }`;
 const FS = `varying vec3 vCol; varying float vA;
@@ -110,7 +113,7 @@ function buildScene() {
   ground.position.set((rb[0][0] + rb[1][0]) / 2, (rb[0][1] + rb[1][1]) / 2, gz - .05); W.add(ground);
   grid = new THREE.GridHelper(Math.max(600, span * 1.5), Math.round(Math.max(600, span * 1.5) / 5), 0x1b2538, 0x111827); grid.rotation.x = PI / 2; grid.position.set(ground.position.x, ground.position.y, gz); W.add(grid);
   // LiDAR reference map
-  const g = new THREE.BufferGeometry(); g.setAttribute("position", new THREE.BufferAttribute(D.ref, 3)); g.boundingSphere = new THREE.Sphere(new THREE.Vector3(), 5000);
+  const g = new THREE.BufferGeometry(); g.setAttribute("position", new THREE.BufferAttribute(D.ref, 3)); if (D.refRgb) g.setAttribute("aRgb", new THREE.BufferAttribute(D.refRgb, 4, true)); g.boundingSphere = new THREE.Sphere(new THREE.Vector3(), 5000);
   lidarPts = new THREE.Points(g, pmat(1, .8, 0xffffff, false)); W.add(lidarPts);
   edges = man.edges.map(e => Object.assign({ sa: 0, sb: 1, act: Math.max(e.ta, e.tb) }, e)).sort((x, y) => x.act - y.act);
   D.sess.forEach((s, i) => {
@@ -119,7 +122,7 @@ function buildScene() {
     rg.setAttribute("position", new THREE.BufferAttribute(s.pts_own, 3)); rg.setAttribute("aPlaced", new THREE.BufferAttribute(s.pts_placed, 3));
     rg.setAttribute("aFused", new THREE.BufferAttribute(s.pts_fused, 3)); rg.setAttribute("aBirth", new THREE.BufferAttribute(s.pts_birth, 1));
     rg.boundingSphere = new THREE.Sphere(new THREE.Vector3(), 5000); rg.setDrawRange(0, 0);
-    const rp = new THREE.Points(rg, pmat(0, .9, col, false)); W.add(rp); O.radar.push(rp);
+    const rp = new THREE.Points(rg, pmat(0, .9, col, false)); W.add(rp); O.radar.push(rp); if (D.refRgb) radarOp();
     // live LiDAR sweep (reference world)
     const sg = new THREE.BufferGeometry(); sg.setAttribute("position", new THREE.BufferAttribute(new Float32Array(s.meta.scan_points * 3), 3)); sg.boundingSphere = new THREE.Sphere(new THREE.Vector3(), 5000);
     sg.setAttribute("aCls", new THREE.BufferAttribute(new Float32Array(s.meta.scan_points), 1));
@@ -364,7 +367,8 @@ function setSpeed(v) { S.speed = v; $("#speed").value = String(v); common.uFresh
 function setStageGoal(g) { S.goal = clamp(g, 0, 2); $$("#stagebtns .btn").forEach(b => b.classList.toggle("on", +b.dataset.s === Math.round(S.goal))); $("#wipes").value = S.goal; }
 function setPlaying(p) { S.playing = p; $("#play").textContent = p ? "Pause" : "Play"; }
 $("#play").onclick = () => { if (!S.playing && S.T >= S.maxT - .05) { S.T = 0; prevT = 0; } setPlaying(!S.playing); };
-$("#lcmode").onchange = e => { common.uLMode.value = +e.target.value; };
+const radarOp = () => { const dim = common.uLMode.value > 1.5; O.radar.forEach(r => { const u = r.material.uniforms.uOpacity; if (u.orig === undefined) u.orig = u.value; u.value = dim ? u.orig * .25 : u.orig; }); };   // camera colours: the radar map steps back so they can be read
+$("#lcmode").onchange = e => { common.uLMode.value = +e.target.value; radarOp(); };
 $("#speed").onchange = e => setSpeed(+e.target.value);
 $("#rt").onclick = () => { setSpeed(1); setPlaying(true); };
 $$("[data-l]").forEach(el => el.onchange = () => { S.L[el.dataset.l] = el.checked ? 1 : 0; });
