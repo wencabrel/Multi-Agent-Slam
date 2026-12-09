@@ -1,0 +1,178 @@
+"""Export ONE recording as a single-session scene for the 3D viewer (no second session, so no place matches and no fusion).
+
+For the sequences that have no partner session (the other Super4DR runs and the NTU4DRadLM sequences converted to the same format).  It reads the radar-inertial odometry poses of the recording
+(outputs/phase65/rio_<seq>_gyrobias.npz), the static radar points (Doppler inliers), and the LiDAR reference trajectory and scans for DISPLAY and SCORING only.  Same file layout as build_scene.py with one
+session; the three stages are identical (nothing is placed or fused), the odometry is drawn after one rigid alignment onto the reference.
+
+usage: PYTHONPATH=. python scripts/viewer/build_single.py --repo . --seq gym --out outputs/viewer/gym
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import json
+from pathlib import Path
+
+import numpy as np
+
+
+def _load(path: Path, name: str):
+    s = importlib.util.spec_from_file_location(name, path)
+    m = importlib.util.module_from_spec(s)
+    s.loader.exec_module(m)
+    return m
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--repo", type=Path, default=Path("."))
+    ap.add_argument("--seq", required=True)
+    ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--per-frame", type=int, default=60)
+    ap.add_argument("--ref-voxel", type=float, default=0.25)
+    ap.add_argument("--scan-step", type=int, default=4)
+    ap.add_argument("--scan-points", type=int, default=2500)
+    ap.add_argument(
+        "--max-frames", type=int, default=6000, help="frames are thinned to at most this many"
+    )
+    a = ap.parse_args()
+    repo = a.repo.resolve()
+    bs = _load(Path(__file__).resolve().parent / "build_scene.py", "build_scene")
+    DISPLAY_BAND, SOURCES, heading_from_positions, voxel_keys = (
+        bs.DISPLAY_BAND,
+        bs.SOURCES,
+        bs.heading_from_positions,
+        bs.voxel_keys,
+    )
+    kd = _load(repo / "experiments/phase65/killer_demo.py", "killer_demo")
+    rio = _load(repo / "experiments/phase65/radar_inertial_odometry.py", "rio")
+    a.out.mkdir(parents=True, exist_ok=True)
+    sd = a.out / "session_day"
+    sd.mkdir(exist_ok=True)
+
+    radar = np.load(repo / f"data/super4dr_bag/{a.seq}/radar.npz", allow_pickle=True)
+    odo = np.load(repo / f"outputs/phase65/rio_{a.seq}_gyrobias.npz")
+    t_all = radar["stamp"]
+    if len(t_all) != len(odo["t"]) or np.abs(t_all - odo["t"]).max() > 1e-6:
+        raise SystemExit("radar and odometry time stamps differ")
+    static: list = []
+    rio.ego_velocities(radar, static)
+    keep_f = np.arange(0, len(t_all), max(1, int(np.ceil(len(t_all) / a.max_frames))))
+    tt = t_all[keep_f]
+    t0 = float(tt[0])
+    T = odo["T"][keep_f]
+    R, p = T[:, :3, :3], T[:, :3, 3]
+    ref = kd.ref_pose_at(repo, a.seq, tt)
+    rz = np.load(repo / f"outputs/phase65/ref_{a.seq}.npz")
+    r_t, r_T = rz["t"], rz["T"]
+    zsens = float(np.median(r_T[:, 2, 3]))
+    Rc, tc = kd.umeyama2d(p[:, :2], ref[:, :2])
+
+    rng = np.random.default_rng(7)
+    pts, birth = [], []
+    for j, f in enumerate(keep_f):
+        Q = static[f]
+        Q = Q[(Q[:, 2] >= DISPLAY_BAND[0]) & (Q[:, 2] <= DISPLAY_BAND[1])]
+        if len(Q) > a.per_frame:
+            Q = Q[rng.choice(len(Q), a.per_frame, replace=False)]
+        if not len(Q):
+            continue
+        w = Q @ R[j].T + p[j]
+        pts.append(np.c_[kd.apply(Rc, tc, w[:, :2]), w[:, 2] + zsens].astype(np.float32))
+        birth.append(np.full(len(Q), tt[j] - t0, np.float32))
+    P = np.concatenate(pts).astype("<f4")
+    for k in SOURCES:
+        P.tofile(sd / f"pts_{k}.f32")
+    np.concatenate(birth).astype("<f4").tofile(sd / "pts_birth.f32")
+    n = len(tt)
+    traj = np.c_[kd.apply(Rc, tc, p[:, :2]), np.full(n, zsens)].astype("<f4")
+    head = heading_from_positions(traj).astype("<f4")
+    for k in SOURCES:
+        traj.tofile(sd / f"traj_{k}.f32")
+        head.tofile(sd / f"head_{k}.f32")
+    ref_xyz = np.c_[ref[:, :2], np.interp(np.clip(tt, r_t[0], r_t[-1]), r_t, r_T[:, 2, 3])]
+    ref_xyz.astype("<f4").tofile(sd / "traj_ref.f32")
+    (tt - t0).astype("<f4").tofile(sd / "frame_t.f32")
+    err = np.linalg.norm(traj[:, :2] - ref[:, :2], axis=1)
+    np.stack([err] * 3).astype("<f4").tofile(sd / "err.f32")
+    rmse = round(float(np.sqrt((err**2).mean())), 2)
+
+    z = np.load(repo / f"data/super4dr_bag/{a.seq}/lidar_imu.npz")
+    rng = np.random.default_rng(3)
+    scans, scan_t, keep = [], [], {}
+    for f in range(len(r_t)):
+        X = z["lid_pts"][z["lid_off"][f] : z["lid_off"][f + 1]].astype(np.float64)
+        if len(X) < 50:
+            continue
+        W = (X @ r_T[f, :3, :3].T + r_T[f, :3, 3]).astype(np.float32)
+        if f % a.scan_step == 0:
+            scans.append(W[rng.choice(len(W), a.scan_points, replace=len(W) < a.scan_points)])
+            scan_t.append(float(z["lid_stamp"][f] - t0))
+        if f % 2 == 0:
+            key = voxel_keys(W, a.ref_voxel)
+            _, u = np.unique(key, return_index=True)
+            for kk, w in zip(key[u], W[u]):
+                keep.setdefault(int(kk), (w, float(z["lid_stamp"][f] - t0)))
+    np.stack(scans).astype("<f4").tofile(sd / "scans.f32")
+    np.array(scan_t, "<f4").tofile(sd / "scans_t.f32")
+    # the LiDAR map appears where and when the vehicle has seen it: points sorted by the time of their first observation
+    ref_map = np.array([v[0] for v in keep.values()], np.float32)
+    ref_birth = np.array([v[1] for v in keep.values()], np.float32)
+    if len(ref_map) > 400000:
+        sel = np.random.default_rng(0).choice(len(ref_map), 400000, replace=False)
+        ref_map, ref_birth = ref_map[sel], ref_birth[sel]
+    order = np.argsort(ref_birth, kind="stable")
+    ref_map, ref_birth = ref_map[order], ref_birth[order]
+    ref_map.astype("<f4").tofile(a.out / "ref_map.f32")
+    ref_birth.astype("<f4").tofile(a.out / "ref_birth.f32")
+
+    manifest = {
+        "scene": a.seq,
+        "single": True,
+        "sessions": [
+            {
+                "name": a.seq,
+                "dir": sd.name,
+                "frames": n,
+                "points": int(len(P)),
+                "scans": len(scans),
+                "scan_points": a.scan_points,
+                "duration_s": float(tt[-1] - t0),
+                "keyframe_t": [],
+                "sensor_height_m": zsens,
+            }
+        ],
+        "reference_map": {
+            "file": "ref_map.f32",
+            "birth_file": "ref_birth.f32",
+            "points": int(len(ref_map)),
+            "voxel_m": a.ref_voxel,
+            "ground_z": float(np.percentile(ref_map[:, 2], 3)),
+            "bounds": [ref_map.min(0).tolist(), ref_map.max(0).tolist()],
+        },
+        "edges": [],
+        "rmse_recomputed_m": {a.seq: {"own": rmse}},
+        "conventions": {
+            "frame": "reference LiDAR world, metres, z up; odometry drawn after one rigid alignment onto the reference",
+            "single_session": "no second session: nothing is placed or fused",
+            "reference_use": "display and scoring only",
+        },
+    }
+    (a.out / "manifest.json").write_text(json.dumps(manifest))
+    print(
+        json.dumps(
+            {
+                "seq": a.seq,
+                "frames": n,
+                "points": int(len(P)),
+                "ref_map": len(ref_map),
+                "rmse_m": rmse,
+            }
+        ),
+        flush=True,
+    )
+
+
+if __name__ == "__main__":
+    main()
