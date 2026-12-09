@@ -44,6 +44,8 @@ def _scene(N=9, H=120, W=160):
 
 
 def test_refinement_recovers_perturbed_relative_poses():
+    if not torch.cuda.is_available():
+        pytest.skip("needs a CUDA GPU")
     from core.map_optimizer.pose_refine import refine
 
     K, poses, imgs, depth, valid = _scene()

@@ -258,6 +258,8 @@ def test_target_off_the_path_of_the_sources_is_rendered_by_forward_warping_their
 
 
 def test_raft_flow_recovers_a_known_shift():
+    if not torch.cuda.is_available():
+        pytest.skip("needs a CUDA GPU")
     import cv2
 
     from core.rendering.flow_depth import raft_flow
