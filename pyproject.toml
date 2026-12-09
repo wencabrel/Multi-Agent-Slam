@@ -25,6 +25,7 @@ extend-exclude = "(extracted/upstream|experiments|figure_scripts|scratchpad)"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["."]
 addopts = "-x"
 
 [tool.setuptools.packages.find]
