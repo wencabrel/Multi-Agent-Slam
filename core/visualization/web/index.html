@@ -1,0 +1,130 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ConsensusMap Viewer</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="app">
+  <header>
+    <div class="brand"><i></i>ConsensusMap</div>
+    <span class="scene-name" id="scene-name">loading…</span>
+    <div class="seg" id="modes" role="tablist" aria-label="Mode">
+      <button class="multi" data-m="story">Story</button><button data-m="explore" class="on">Explore</button><button class="multi" data-m="compare">Compare</button>
+    </div>
+    <div class="spacer"></div>
+    <span class="chip rt" id="chip-mode" title="The recorded run is streamed from the exported results at the recorded speed">REPLAY · 8×</span>
+    <span class="chip" id="chip-fps">-- fps</span>
+    <button class="iconbtn" id="btn-shot" title="Save a PNG of the scene">Screenshot</button>
+    <button class="iconbtn" id="btn-full" title="Fullscreen">Fullscreen</button>
+  </header>
+
+  <aside id="left">
+    <h3>Sessions</h3>
+    <label class="tog"><input type="checkbox" data-l="day" checked><span class="sw" style="--c:var(--day)"></span><span id="name-day">Day</span><small id="n-day">0 pts</small></label>
+    <label class="tog multi"><input type="checkbox" data-l="night" checked><span class="sw" style="--c:var(--night)"></span><span id="nm-night">Night</span><small id="n-night">0 pts</small></label>
+    <label class="tog three"><input type="checkbox" data-l="third" checked><span class="sw" style="--c:var(--third)"></span><span id="nm-third">Third</span><small id="n-third">0 pts</small></label>
+    <h3>Sensors</h3>
+    <label class="tog"><input type="checkbox" data-l="radar" checked><span class="sw" style="--c:var(--day)"></span>4D radar map</label>
+    <label class="tog"><input type="checkbox" data-l="lidarmap" checked><span class="sw" style="--c:var(--ref)"></span><span id="lbl-ref">LiDAR reference map</span><small id="lbl-ref-small">scoring</small></label>
+    <label class="tog"><input type="checkbox" data-l="scan" checked><span class="sw" style="--c:var(--warn)"></span>LiDAR sweep now</label>
+    <label class="tog"><input type="checkbox" data-l="cam" checked><span class="sw" style="--c:var(--warn)"></span>Camera frustum</label>
+    <label class="tog"><input type="checkbox" data-l="fov" checked><span class="sw" style="--c:#4b6bff"></span>Radar field of view</label>
+    <h3>Result</h3>
+    <label class="tog"><input type="checkbox" data-l="traj" checked><span class="sw" style="--c:#fff"></span>Trajectories</label>
+    <label class="tog boxonly"><input type="checkbox" data-l="box" checked><span class="sw" style="--c:#f4b73c"></span>Object boxes (dataset labels)</label>
+    <label class="tog"><input type="checkbox" data-l="reftraj"><span class="sw" style="--c:var(--refpath)"></span>Reference trajectory</label>
+    <label class="tog multi"><input type="checkbox" data-l="match" checked><span class="sw" style="--c:var(--warn)"></span>Place matches</label>
+    <h3>Look</h3>
+    <div class="row">LiDAR colour<select id="lcmode"><option value="1">By height</option><option value="0">Grey</option></select></div>
+    <div class="row">Colour<select id="cmode"><option value="0">By session</option><option value="1">By age</option><option value="2">By height</option></select></div>
+    <div class="row">Size<input id="psize" type="range" min="1" max="6" step="0.1" value="2.6" aria-label="Point size"></div>
+    <h3>Camera</h3>
+    <div class="btns" id="presets">
+      <button class="btn on" data-p="orbit">Orbit</button><button class="btn" data-p="top">Top</button><button class="btn" data-p="chase0">Chase day</button><button class="btn multi" data-p="chase1">Chase night</button><button class="btn three" data-p="chase2">Chase third</button><button class="btn" data-p="free">Free</button>
+    </div>
+    <p class="note">Drag to rotate, right-drag or Shift-drag to pan, wheel to zoom. Keys: 1–5 views, Space play or pause, ← → seek 5 s.</p>
+  </aside>
+
+  <main id="stage">
+    <canvas id="gl" aria-label="3D scene"></canvas>
+    <div class="ov" id="legend">
+      <div><span class="sw" style="--c:var(--day)"></span><span id="leg-day">Day radar</span></div>
+      <div class="multi"><span class="sw" style="--c:var(--night)"></span><span id="leg-night">Night radar</span></div>
+      <div class="three"><span class="sw" style="--c:var(--third)"></span><span id="leg-third">Third radar</span></div>
+      <div class="refleg"><span class="sw" style="--c:var(--ref)"></span><span id="leg-ref">LiDAR reference (display and scoring only)</span></div>
+      <div class="multi"><span class="sw" style="--c:var(--warn)"></span>Place match between sessions</div>
+    </div>
+    <div class="ov" id="badge">Replay of a recorded run, streamed from exported results</div>
+    <div class="ov" id="toolbar">
+      <div class="stagebtns" id="stagebtns">
+        <button class="btn on" data-s="0">Own frames</button><button class="btn" data-s="1">Placed</button><button class="btn" data-s="2">Fused</button>
+      </div>
+      <div id="wipe"><span>own frames</span><input id="wipes" type="range" min="0" max="2" step="0.01" value="0" aria-label="Stage from own frames to fused"><span>fused</span></div>
+      <span id="stagel">stage 0.00</span>
+    </div>
+    <div class="ov multi" id="story">
+      <div id="dots"></div>
+      <h4 id="st-t"></h4><p id="st-p"></p>
+      <div class="btns"><button class="btn" id="st-prev">Back</button><button class="btn" id="st-next">Next</button></div>
+    </div>
+    <div class="ov" id="pip">
+      <div class="tabs">
+        <button class="on" data-cs="0">Day</button><button class="multi" data-cs="1">Night</button><button class="three" data-cs="2">Third</button><span class="gap"></span>
+        <button class="on" data-ck="color">Colour</button><button data-ck="ir">Infrared</button>
+      </div>
+      <canvas id="pipc" width="384" height="216"></canvas>
+      <div id="pipinfo">loading camera…</div>
+    </div>
+    <div id="loading"><div id="load-msg">Loading scene…</div><div class="bar"><i id="load-bar"></i></div></div>
+  </main>
+
+  <aside id="right">
+    <h3>Sessions</h3>
+    <div class="card"><div class="hd"><span class="sw" style="--c:var(--day)"></span><span id="card-day">Day</span></div>
+      <div class="kv"><span>Radar points shown</span><b id="d-pts">0</b><span>Session time</span><b id="d-t">0</b><span>Speed</span><b id="d-v">0</b><span>Error vs reference (stage)</span><b id="d-e">0</b></div></div>
+    <div class="card multi"><div class="hd"><span class="sw" style="--c:var(--night)"></span><span id="card-night">Night</span></div>
+      <div class="kv"><span>Radar points shown</span><b id="n-pts">0</b><span>Session time</span><b id="n-t">0</b><span>Speed</span><b id="n-v">0</b><span>Error vs reference (stage)</span><b id="n-e">0</b></div></div>
+    <div class="card three"><div class="hd"><span class="sw" style="--c:var(--third)"></span><span id="card-third">Third</span></div>
+      <div class="kv"><span>Radar points shown</span><b id="t-pts">0</b><span>Session time</span><b id="t-t">0</b><span>Speed</span><b id="t-v">0</b><span>Error vs reference (stage)</span><b id="t-e">0</b></div></div>
+    <h3 class="multi">Fusion</h3>
+    <div class="card multi"><div class="kv"><span>Stage</span><b id="f-stage">Own frames</b><span>Place matches so far</span><b id="f-match">0 / 0</b><span>Supporting edges</span><b id="f-sup">0</b><span>Sent so far (online)</span><b id="f-bytes">0 kB</b><span>Edge messages (whole run)</span><b id="f-msg">0</b></div></div>
+    <h3 class="boxonly">Objects in this frame</h3>
+    <div class="card boxonly" id="objcard"></div>
+    <h3 class="noscore">Scored result (RMSE m, whole run)</h3>
+    <div class="card noscore"><table class="m" id="tbl-ate"><thead><tr><th>stage</th><th>day</th><th>night</th></tr></thead><tbody></tbody></table></div>
+    <h3 class="multi fscore">Map F-score at 1 m (per session)</h3>
+    <div class="card multi fscore"><table class="m" id="tbl-f"><thead><tr><th>stage</th><th>day</th><th>night</th></tr></thead><tbody></tbody></table></div>
+    <h3 class="noscore" id="err-day">Error over time, day (m)</h3>
+    <div class="legendline multi"><span><i style="--c:#8793ab"></i>own</span><span><i style="--c:#f4b73c"></i>placed</span><span><i style="--c:#62e6a0"></i>fused</span></div>
+    <canvas class="spark noscore" id="sp-day" aria-label="Error over time, day"></canvas>
+    <h3 class="multi" id="err-night">Error over time, night (m)</h3>
+    <canvas class="spark multi" id="sp-night" aria-label="Error over time, night"></canvas>
+    <h3 class="three" id="err-third">Error over time, third (m)</h3>
+    <canvas class="spark three" id="sp-third" aria-label="Error over time, third"></canvas>
+    <h3 class="multi bytesel">Online messages (kB, cumulative)</h3>
+    <canvas class="spark multi bytesel" id="sp-bytes" aria-label="Cumulative message bytes"></canvas>
+    <h3 class="multi">Place matches</h3>
+    <div id="mlist" class="multi"></div>
+    <p class="note noscore" id="err-note">Error is measured against the LiDAR reference after the same best rigid alignment as the scored table. The reference is never used by the method.</p>
+  </aside>
+
+  <section id="timeline">
+    <div class="transport">
+      <button class="btn" id="play" aria-label="Play or pause">Pause</button>
+      <select id="speed" aria-label="Speed"><option value="1">1× real time</option><option value="2">2×</option><option value="4">4×</option><option value="8" selected>8×</option><option value="16">16×</option><option value="32">32×</option></select>
+      <button class="btn" id="rt" title="Play at the recorded speed (1x)">Real time</button>
+      <span class="time" id="time">0:00 / 0:00</span>
+    </div>
+    <canvas id="tl" aria-label="Timeline"></canvas>
+  </section>
+</div>
+<script src="three.min.js"></script>
+<script src="viewer.js"></script>
+</body>
+</html>
