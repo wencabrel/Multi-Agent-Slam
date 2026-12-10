@@ -44,6 +44,13 @@ def main() -> None:
     ap.add_argument("--image-times", type=Path, default=None)
     ap.add_argument("--max-range", type=float, default=35.0)
     ap.add_argument("--image-step", type=int, default=1)
+    ap.add_argument(
+        "--fade-from",
+        type=float,
+        default=0.0,
+        help="metres: beyond this range a measured colour fades toward its grey over the next 30 m "
+        "(haze and the calibration error make distant colours unreliable); 0 = off",
+    )
     ap.add_argument("--debug-image", type=Path, default=None)
     a = ap.parse_args()
     repo = a.repo.resolve()
@@ -126,6 +133,10 @@ def main() -> None:
         seen = pc[:, 2] <= zb[vi, ui] + 0.5
         img = load_image(k)
         col = img[vi, ui][:, ::-1]
+        if a.fade_from > 0:
+            keep = np.clip(1.0 - (pc[:, 2] - a.fade_from) / 30.0, 0.35, 1.0)[:, None]
+            lum = col.astype(np.float32) @ np.array([0.299, 0.587, 0.114], np.float32)
+            col = np.clip(lum[:, None] + (col - lum[:, None]) * keep, 0, 255).astype(np.uint8)
         take = seen & (pc[:, 2] < best[cand])
         best[cand[take]] = pc[take, 2]
         rgb[cand[take], :3] = col[take]
