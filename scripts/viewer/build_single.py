@@ -33,6 +33,20 @@ SUPER4DR_CAM_R = [[-0.0101, -0.9999, 0.0077], [0.0076, -0.0078, -0.9999], [0.999
 SUPER4DR_CAM_F = 620.0  # pixels at 640 x 480, principal point at the image centre
 
 
+# SNAIL-Radar: ZED2i left camera, GRAYSCALE only (the bags carry image_raw_gray, no colour). Intrinsics are the bag's
+# camera_info (1280 x 720; the raw image shows little distortion, so a pinhole model is used). The rotation from the
+# radar frame (x forward, y left, z up) to the camera frame is the nominal forward-facing one corrected by the rotation
+# fitted between the ZED odometry and the radar-inertial odometry over 1 s windows (yaw -0.9, pitch 1.3, roll -0.6
+# deg on session D) and checked by projecting the bag's own LiDAR into the image; translation taken as zero.
+SNAIL_CAM_K = [[533.04, 0, 659.02], [0, 533.605, 364.98], [0, 0, 1.0]]
+SNAIL_CAM_R = [
+    [0.0159, -0.9998, -0.0105],
+    [0.0225, 0.0108, -0.9997],
+    [0.9996, 0.0157, 0.0227],
+]
+SNAIL_HOOD_FRAC = 0.80  # the car bonnet fills the bottom of the image
+
+
 def make_colourer(repo, session_dir, t0, radar_t0, hood_frac=None, rig="ntu"):
     """returns f(Q, t) -> uint8 [n, 4]: the RGB camera colour of radar points Q (radar frame) at session time t.
     Alpha 255 where the point falls inside the image, 0 elsewhere. Calibration: NTU4DRadLM radar-to-RGB and camera
@@ -47,7 +61,12 @@ def make_colourer(repo, session_dir, t0, radar_t0, hood_frac=None, rig="ntu"):
             if ":" in ln and not ln.startswith("#")
         }
 
-    if rig == "super4dr":
+    base_w = 640.0
+    if rig == "snail":
+        Rc, tc = np.array(SNAIL_CAM_R), np.zeros(3)
+        K, dist, base_w = np.array(SNAIL_CAM_K), np.zeros(5), 1280.0
+        hood_frac = SNAIL_HOOD_FRAC
+    elif rig == "super4dr":
         Rc, tc = np.array(SUPER4DR_CAM_R), np.zeros(3)
         K = np.array([[SUPER4DR_CAM_F, 0, 320], [0, SUPER4DR_CAM_F, 240], [0, 0, 1.0]])
         dist = np.zeros(5)
@@ -70,7 +89,7 @@ def make_colourer(repo, session_dir, t0, radar_t0, hood_frac=None, rig="ntu"):
             )
         img = cache[j]
         h, w = img.shape[:2]
-        sc = w / 640.0
+        sc = w / base_w
         pc = Q @ Rc.T + tc
         out = np.zeros((len(Q), 4), np.uint8)
         ok = pc[:, 2] > 0.5
