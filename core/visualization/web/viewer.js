@@ -45,7 +45,7 @@ async function load() {
   if (window.__sceneSel) $("#scene-name").replaceWith(window.__sceneSel); else $("#scene-name").textContent = `${man.scene}`;
   D.ref = new Float32Array(await getBuf(BASE + man.reference_map.file));
   D.refBirth = man.reference_map.birth_file ? new Float32Array(await getBuf(BASE + man.reference_map.birth_file)) : null;   // scenes whose LiDAR map is revealed as it is seen
-  if (man.sessions.some(s => s.rgb_file)) { const o = document.createElement("option"); o.value = "3"; o.textContent = "Camera RGB"; o.selected = true; $("#cmode").appendChild(o); S.colour = 3; common.uMode.value = 3; }
+  if (man.sessions.some(s => s.rgb_file)) { const o = document.createElement("option"); o.value = "3"; o.textContent = man.camera_gray ? "Camera brightness (grayscale)" : "Camera RGB"; o.selected = true; $("#cmode").appendChild(o); S.colour = 3; common.uMode.value = 3; }
   D.refRgb = man.reference_map.rgb_file ? new Uint8Array(await getBuf(BASE + man.reference_map.rgb_file)) : null;   // LiDAR map coloured by the RGB camera
   if (D.refRgb || man.sessions.some(s => s.scans_rgb_file)) { const o = document.createElement("option"); o.value = "2"; o.textContent = "Camera colour"; o.selected = true; $("#lcmode").appendChild(o); common.uLMode.value = 2; }
   for (const [i, s] of man.sessions.entries()) {
