@@ -25,7 +25,12 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("scene", type=Path)
     ap.add_argument("--radius", type=float, default=3.0)
-    ap.add_argument("--dark", type=float, default=40.0, help="mean measured pixel value below which a session counts as night")
+    ap.add_argument(
+        "--dark",
+        type=float,
+        default=40.0,
+        help="mean measured pixel value below which a session counts as night",
+    )
     a = ap.parse_args()
     mp = a.scene / "manifest.json"
     man = json.loads(mp.read_text())
@@ -39,7 +44,9 @@ def main() -> None:
         P = np.fromfile(d / "pts_fused.f32", "<f4").reshape(-1, 3)
         C = np.fromfile(d / s["rgb_file"], np.uint8).reshape(-1, 4)
         seen = C[:, 3] > 0
-        filled = seen & (C[:, 3] == ALPHA)  # a previous run of this script: recompute from the current map
+        filled = seen & (
+            C[:, 3] == ALPHA
+        )  # a previous run of this script: recompute from the current map
         night = bool(s.get("rgb_source")) or (seen.any() and C[seen & ~filled, :3].mean() < a.dark)
         dark = night
         want = np.ones(len(C), bool) if dark else (~seen | filled)
@@ -52,8 +59,12 @@ def main() -> None:
         C[far] = 0  # no map neighbour: the viewer's fallback colour (rare)
         C.tofile(d / s["rgb_file"])
         if dark:
-            s["rgb_source"] = "LiDAR-map colours from the daytime camera (the night camera is too dark)"
-        print(f"{a.scene.name}/{s['dir']}: night={bool(dark)} coloured {float((C[:, 3] > 0).mean()):.2f}")
+            s["rgb_source"] = (
+                "LiDAR-map colours from the daytime camera (the night camera is too dark)"
+            )
+        print(
+            f"{a.scene.name}/{s['dir']}: night={bool(dark)} coloured {float((C[:, 3] > 0).mean()):.2f}"
+        )
     mp.write_text(json.dumps(man))
 
 

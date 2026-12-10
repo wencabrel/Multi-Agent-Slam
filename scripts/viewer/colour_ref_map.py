@@ -148,7 +148,9 @@ def main() -> None:
             cv2.imwrite(str(a.debug_image), dbg)
     rgb.tofile(a.scene / "ref_rgb.u8")
     man["reference_map"]["rgb_file"] = "ref_rgb.u8"
-    man["reference_map"]["rgb_source"] = "RGB camera images projected with " + ("the dataset calibration" if a.rig == "ntu" else "the motion-based Super4DR calibration")
+    man["reference_map"]["rgb_source"] = "RGB camera images projected with " + (
+        "the dataset calibration" if a.rig == "ntu" else "the motion-based Super4DR calibration"
+    )
     (a.scene / "manifest.json").write_text(json.dumps(man, indent=1))
     print(f"{int((rgb[:, 3] > 0).sum())} of {len(ref)} map points coloured")
 
