@@ -59,6 +59,21 @@ The experiments are organized by stage under `experiments/`; each script documen
 - **Everything, from raw data:** `experiments/phase7/regenerate/scripts/run_all.sh [odometry chain install tables figures]` runs the stages in dependency order. The odometry stage is long; the stages can be run one at a time.
 - **Tests:** `PYTHONPATH=. python -m pytest tests -q`.
 
+### Viewing the results in the browser
+
+`core/visualization/realtime_viewer.py` serves a 3D viewer (three.js, no install step) that replays exported scenes: the radar map growing as the vehicle moves, the three stages (own frames, rigid placement, drift-field fusion) switchable at any time, the place matches between sessions, the error against the LiDAR reference, the camera frames, and the labelled boxes on TJ4DRadSet.
+
+1. Export a scene (once per recording; outputs go under `outputs/viewer/<scene>/`):
+   - two sessions, day and night: `python scripts/viewer/build_scene.py --help`, then `python scripts/viewer/add_ref_birth.py outputs/viewer/<scene>` so the LiDAR map is revealed along the route instead of being shown whole;
+   - one recording: `python scripts/viewer/build_single.py --repo . --seq <sequence> --out outputs/viewer/<scene>`;
+   - three sessions fused (NTU4DRadLM loops, SNAIL R/S/D): `python scripts/viewer/build_multi.py --repo . --dataset ntu|snail --out outputs/viewer/<scene>`;
+   - TJ4DRadSet sequence: `python scripts/viewer/build_tj4d.py --help`.
+   Run the exporters with the `super4d` environment and `PYTHONPATH=.`.
+2. Serve a scene or a folder of scenes: `PYTHONPATH=. python core/visualization/realtime_viewer.py --scene outputs/viewer --port 8765`.
+3. Open `http://127.0.0.1:8765/`. A folder of scenes gives a dropdown in the header; `?scene=<name>` opens one directly. Space plays or pauses, the arrow keys seek, keys 1 to 5 change the camera.
+
+The replay is of recorded runs streamed from exported files; it is not a live connection to a sensor. Browser test of every panel: `node tests/viewer_e2e/viewer_e2e.mjs` (needs `puppeteer-core` and Chrome).
+
 Reference trajectories (LiDAR odometry) are produced once by `experiments/phase65/reference_lidar_odometry.py` and, for night sessions, `experiments/phase65/register_night_to_day.py`; they are inputs of the scoring only.
 
 ## Repository layout
