@@ -24,9 +24,19 @@ def _load(path: Path, name: str):
     return m
 
 
-def make_colourer(repo, session_dir, t0, radar_t0, hood_frac=None):
+# Super4DR RGB camera (the bags carry no calibration; the authors have not published it). Estimated from the
+# rig's own motion: the camera's frame-to-frame rotation and travel direction (ORB + essential matrix) against the
+# LiDAR reference poses, rotation and focal length fitted jointly on building1, canteen, library and gym (three of
+# the four agree within 2.4 deg). Rotation maps the canonical radar / LiDAR frame (x forward, y left, z up) to the
+# camera frame (x right, y down, z forward); translation is taken as zero; the lens is taken as a pinhole.
+SUPER4DR_CAM_R = [[-0.0101, -0.9999, 0.0077], [0.0076, -0.0078, -0.9999], [0.9999, -0.01, 0.0077]]
+SUPER4DR_CAM_F = 620.0  # pixels at 640 x 480, principal point at the image centre
+
+
+def make_colourer(repo, session_dir, t0, radar_t0, hood_frac=None, rig="ntu"):
     """returns f(Q, t) -> uint8 [n, 4]: the RGB camera colour of radar points Q (radar frame) at session time t.
-    Alpha 255 where the point falls inside the image, 0 elsewhere. Calibration: NTU4DRadLM radar-to-RGB and camera intrinsics.
+    Alpha 255 where the point falls inside the image, 0 elsewhere. Calibration: NTU4DRadLM radar-to-RGB and camera
+    intrinsics (rig "ntu"), or the motion-based Super4DR estimate above (rig "super4dr").
     """
     import cv2
 
@@ -37,10 +47,15 @@ def make_colourer(repo, session_dir, t0, radar_t0, hood_frac=None):
             if ":" in ln and not ln.startswith("#")
         }
 
-    cal = repo / "data/ntu4dradlm/calib"
-    v, c = kv(cal / "calib_radar_to_rgb.txt"), kv(cal / "calib_cam_rgb.txt")
-    Rc, tc = v["R"].reshape(3, 3), v["T"]
-    K, dist = c["K_00"].reshape(3, 3), c["D_00"][:5]
+    if rig == "super4dr":
+        Rc, tc = np.array(SUPER4DR_CAM_R), np.zeros(3)
+        K = np.array([[SUPER4DR_CAM_F, 0, 320], [0, SUPER4DR_CAM_F, 240], [0, 0, 1.0]])
+        dist = np.zeros(5)
+    else:
+        cal = repo / "data/ntu4dradlm/calib"
+        v, c = kv(cal / "calib_radar_to_rgb.txt"), kv(cal / "calib_cam_rgb.txt")
+        Rc, tc = v["R"].reshape(3, 3), v["T"]
+        K, dist = c["K_00"].reshape(3, 3), c["D_00"][:5]
     idx = json.loads((session_dir / "cam_index.json").read_text())["streams"]["color"]
     ct = np.array(idx["t"])
     buf = (session_dir / "cam_color.bin").read_bytes()
@@ -134,6 +149,7 @@ def main() -> None:
             t0,
             float(t_all[0]),
             hood_frac=0.72 if a.seq.startswith("ntu_loop") else None,
+            rig="ntu" if a.seq.startswith("ntu") else "super4dr",
         )
         if a.camera_colour
         else None
