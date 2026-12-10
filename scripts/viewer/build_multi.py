@@ -43,6 +43,11 @@ def main() -> None:
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--per-frame", type=int, default=60)
     ap.add_argument("--frame-step", type=int, default=2)
+    ap.add_argument(
+        "--camera-colour",
+        action="store_true",
+        help="ntu only: colour the radar points from the RGB camera (needs outputs/viewer/ntu_<loop>/session_day camera files)",
+    )
     a = ap.parse_args()
     repo = a.repo.resolve()
     from core.consensus.trajectory_pgo import compose, inverse
@@ -50,6 +55,7 @@ def main() -> None:
     fig = _load(repo / "experiments/phase6/figure_real_data.py", "figure_real_data")
     ee = fig.ee
     bs = _load(Path(__file__).resolve().parent / "build_scene.py", "build_scene")
+    single = _load(Path(__file__).resolve().parent / "build_single.py", "build_single")
     if a.dataset == "ntu":
         names, P, ref, edges, tkf, caches = ee.load_ntu(repo, a.ntu_payload)
         title = "NTU4DRadLM loop1 + loop2 + loop3"
@@ -98,7 +104,7 @@ def main() -> None:
     manifest = {
         "scene": title,
         "sessions": [],
-        "no_camera": True,
+        **({} if a.camera_colour else {"no_camera": True}),
         "no_fscore": True,
         "conventions": {
             "frame": "reference (ground-truth) track frame, metres, shifted to the track centre; every stage drawn after ONE rigid alignment fitted on the fused keyframe positions",
@@ -109,7 +115,7 @@ def main() -> None:
             "fusion": "experiments/phase6 (verified place-match edges, consensus placement, drift-field fusion), unchanged",
         },
         "metrics": {"ate_m": ate, "union_ate_m": union},
-        "sensor_note": "radar only: no LiDAR points and no camera in these sessions",
+        "sensor_note": "radar only: no LiDAR points in these sessions",
     }
     rng = np.random.default_rng(7)
     t0s, frames_t = [], []
@@ -140,7 +146,15 @@ def main() -> None:
             for k in SOURCES
         }
         pts = {k: [] for k in SOURCES}
-        birth = []
+        birth, cols = [], []
+        colourer = None
+        if a.camera_colour:
+            radar_t0 = float(
+                np.load(repo / f"data/super4dr_bag/ntu_{names[i]}/radar.npz")["stamp"][0]
+            )
+            colourer = single.make_colourer(
+                repo, a.out.parent / f"ntu_{names[i]}" / "session_day", t0, radar_t0, hood_frac=0.72
+            )
         for j, f in enumerate(keep):
             Q = pts_all[off[f] : off[f + 1], :3]
             Q = Q[(Q[:, 2] >= BAND[0]) & (Q[:, 2] <= BAND[1])]
@@ -154,9 +168,13 @@ def main() -> None:
                 xy = place(w[:, :2], G[k][j]) @ Rc.T + tc - org
                 pts[k].append(np.c_[xy, zz].astype(np.float32))
             birth.append(np.full(len(Q), tt[j] - t0, np.float32))
+            if colourer is not None:
+                cols.append(colourer(Q, tt[j] - t0))
         for k in SOURCES:
             np.concatenate(pts[k]).astype("<f4").tofile(sd / f"pts_{k}.f32")
         np.concatenate(birth).astype("<f4").tofile(sd / "pts_birth.f32")
+        if cols:
+            np.concatenate(cols).tofile(sd / "pts_rgb.u8")
         npts = int(sum(len(b) for b in birth))
         for k in SOURCES:
             traj = np.c_[pos[k] @ Rc.T + tc - org, np.full(n, SENSOR_HEIGHT_M)].astype("<f4")
@@ -178,6 +196,7 @@ def main() -> None:
                 "dir": sd.name,
                 "frames": n,
                 "points": npts,
+                **({"rgb_file": "pts_rgb.u8"} if cols else {}),
                 "scans": 0,
                 "scan_points": 1,
                 "duration_s": float(tt[-1] - t0),
