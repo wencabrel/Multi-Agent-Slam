@@ -34,9 +34,14 @@ def main() -> None:
     a = ap.parse_args()
     mp = a.scene / "manifest.json"
     man = json.loads(mp.read_text())
-    ref = np.fromfile(a.scene / man["reference_map"]["file"], "<f4").reshape(-1, 3)
-    rr = np.fromfile(a.scene / man["reference_map"]["rgb_file"], np.uint8).reshape(-1, 4)
-    tree = cKDTree(ref)
+    rm = man.get("reference_map") or {}
+    own_only = (
+        "rgb_file" not in rm
+    )  # no coloured LiDAR map (SNAIL): use the seen radar points of the session itself
+    if not own_only:
+        ref = np.fromfile(a.scene / rm["file"], "<f4").reshape(-1, 3)
+        rr = np.fromfile(a.scene / rm["rgb_file"], np.uint8).reshape(-1, 4)
+        tree = cKDTree(ref)
     for s in man["sessions"]:
         if not s.get("rgb_file"):
             continue
@@ -44,10 +49,16 @@ def main() -> None:
         P = np.fromfile(d / "pts_fused.f32", "<f4").reshape(-1, 3)
         C = np.fromfile(d / s["rgb_file"], np.uint8).reshape(-1, 4)
         seen = C[:, 3] > 0
+        if own_only:
+            m = C[:, 3] == 255  # measured by the camera
+            ref, rr = P[m], C[m]
+            tree = cKDTree(ref)
         filled = seen & (
             C[:, 3] == ALPHA
         )  # a previous run of this script: recompute from the current map
-        night = bool(s.get("rgb_source")) or (seen.any() and C[seen & ~filled, :3].mean() < a.dark)
+        night = (not own_only) and (
+            bool(s.get("rgb_source")) or (seen.any() and C[seen & ~filled, :3].mean() < a.dark)
+        )
         dark = night
         want = np.ones(len(C), bool) if dark else (~seen | filled)
         dist, j = tree.query(P[want], distance_upper_bound=a.radius)
