@@ -102,7 +102,7 @@ body.nocam #pip, body.nocam label.tog:has([data-l=cam]){display:none !important}
 body.frames .boxonly{display:revert}
 body.frames .noscore, body.noref label.tog:has([data-l=lidarmap]), body.noscan label.tog:has([data-l=scan]){display:none !important}
 body.frames label.tog.boxonly{display:flex}
-body.noref .refleg, body.frames label.tog:has([data-l=reftraj]){display:none !important}
+body.noref .refleg, body.noref.noscan #lcrow, body.frames label.tog:has([data-l=reftraj]){display:none !important}
 body.single:not(.staged) #toolbar{display:none !important}
 .three{display:none}
 body.multi3 .three{display:block}

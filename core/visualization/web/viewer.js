@@ -45,15 +45,18 @@ async function load() {
   if (window.__sceneSel) $("#scene-name").replaceWith(window.__sceneSel); else $("#scene-name").textContent = `${man.scene}`;
   D.ref = new Float32Array(await getBuf(BASE + man.reference_map.file));
   D.refBirth = man.reference_map.birth_file ? new Float32Array(await getBuf(BASE + man.reference_map.birth_file)) : null;   // scenes whose LiDAR map is revealed as it is seen
+  if (man.sessions.some(s => s.rgb_file)) { const o = document.createElement("option"); o.value = "3"; o.textContent = "Camera RGB"; o.selected = true; $("#cmode").appendChild(o); S.colour = 3; common.uMode.value = 3; }
   D.refRgb = man.reference_map.rgb_file ? new Uint8Array(await getBuf(BASE + man.reference_map.rgb_file)) : null;   // LiDAR map coloured by the RGB camera
-  if (D.refRgb) { const o = document.createElement("option"); o.value = "2"; o.textContent = "Camera colour"; o.selected = true; $("#lcmode").appendChild(o); common.uLMode.value = 2; }
+  if (D.refRgb || man.sessions.some(s => s.scans_rgb_file)) { const o = document.createElement("option"); o.value = "2"; o.textContent = "Camera colour"; o.selected = true; $("#lcmode").appendChild(o); common.uLMode.value = 2; }
   for (const [i, s] of man.sessions.entries()) {
     const o = { meta: s, n: s.frames };
     const bufs = await Promise.all(FILES.map(f => getBuf(`${BASE}${s.dir}/${f}.f32`)));
     FILES.forEach((f, k) => { o[f] = new Float32Array(bufs[k]); });
     o.npts = o.pts_birth.length;
+    if (s.rgb_file) o.rgb = new Uint8Array(await getBuf(`${BASE}${s.dir}/${s.rgb_file}`));   // radar points coloured by the RGB camera
     if (man.boxes) { const bb = new Float32Array(await getBuf(`${BASE}${s.dir}/boxes.f32`)); o.boxes = bb; o.nbox = bb.length / 9;
       const rc = await fetch(`${BASE}${s.dir}/scans_cls.u8`, { cache: "no-store" }); if (rc.ok) o.scans_cls = Float32Array.from(new Uint8Array(await rc.arrayBuffer())); }
+    if (s.scans_rgb_file) o.scans_rgb = new Uint8Array(await getBuf(`${BASE}${s.dir}/${s.scans_rgb_file}`));
     D.sess.push(o);
     progress(`Loaded ${s.name}`);
   }
@@ -74,7 +77,7 @@ const VS = `
 attribute vec3 aPlaced; attribute vec3 aFused; attribute float aBirth; attribute float aCls; attribute vec4 aRgb;
 uniform float uStage,uTime,uSize,uPx,uMode,uAgeMax,uFreshK,uScale,uGround,uHRange,uKind,uOpacity,uLMode,uFrame,uPre; uniform vec3 uColor;
 varying vec3 vCol; varying float vA;
-vec3 vivid(vec3 c){float l=dot(c,vec3(.299,.587,.114)); c=mix(vec3(l),c,1.9); return clamp(pow(c,vec3(.75))*1.15,0.,1.);}
+vec3 vivid(vec3 c){float l=dot(c,vec3(.299,.587,.114)); c=mix(vec3(l),c,2.6); c=clamp(pow(c,vec3(.7))*1.2,0.,1.); float m=dot(c,vec3(.299,.587,.114)); return clamp(c*max(1.0,.62/max(m,.04)),0.,1.);}   // dark pixels are lifted to a readable level, hue kept
 vec3 ramp(float h){h=clamp(h,0.0,1.0);vec3 a=vec3(.15,.35,.95),b=vec3(.10,.75,.55),c=vec3(.95,.65,.10),d=vec3(.90,.15,.20);
   return h<.33?mix(a,b,h/.33):(h<.66?mix(b,c,(h-.33)/.33):mix(c,d,(h-.66)/.34));}
 void main(){
@@ -85,13 +88,13 @@ void main(){
   if(uKind<.5){
     float age=uPre>.5?0.0:max(uTime-aBirth,0.0); fresh=uPre>.5?0.0:exp(-age*uFreshK);
     col=uColor;
-    if(uMode>1.5) col=ramp(h); else if(uMode>.5) col=mix(vec3(.30,.92,.46),vec3(.30,.30,.34),clamp(age/uAgeMax,0.,1.));
+    if(uMode>2.5) col=aRgb.a>.5?vivid(aRgb.rgb):vec3(.34,.40,.52); else if(uMode>1.5) col=ramp(h); else if(uMode>.5) col=mix(vec3(.30,.92,.46),vec3(.30,.30,.34),clamp(age/uAgeMax,0.,1.));
     col=mix(col,vec3(1.0),fresh*.35); a*=mix(.95,.5,clamp(age/uAgeMax,0.,1.));
-  } else if(uKind<1.5){ col=uLMode>1.5 ? (aRgb.a>.5 ? vivid(aRgb.rgb) : vec3(.20,.23,.30)) : uLMode>.5 ? ramp(h)*.9 : vec3(.56,.63,.76)*(.5+.5*clamp(h,0.,1.)); }
-  else { col=(uFrame>.5 && uLMode>.5) ? ramp(h) : vec3(1.0,.78,.30);
+  } else if(uKind<1.5){ col=uLMode>1.5 ? (aRgb.a>.9 ? vivid(aRgb.rgb) : (aRgb.a>.35 ? vivid(aRgb.rgb)*.6 : (aRgb.a>.1 ? vivid(aRgb.rgb)*.4 : vec3(.15,.16,.19)))) : uLMode>.5 ? ramp(h)*.9 : vec3(.56,.63,.76)*(.5+.5*clamp(h,0.,1.)); }
+  else { col=(uFrame>.5 && uLMode>.5) ? ramp(h) : vec3(1.0,.78,.30); if(uLMode>1.5 && aRgb.a>.5) col=vivid(aRgb.rgb);
     if(aCls>.5){ col = aCls<1.5?vec3(.96,.72,.24):(aCls<2.5?vec3(1.0,.36,.54):(aCls<3.5?vec3(.38,.90,.63):(aCls<4.5?vec3(.71,.55,1.0):vec3(.9,.93,.97)))); } }
   vCol=col; vA=a;
-  float size=uKind<.5?uSize*(1.0+fresh*1.0):(uKind<1.5?uSize*(uLMode>1.5?.9:.55):(aCls>.5?uSize*1.6:uSize*.9));
+  float size=uKind<.5?uSize*(1.0+fresh*1.0):(uKind<1.5?uSize*(uLMode>1.5?(aRgb.a>.9?1.15:(aRgb.a>.1?.9:.6)):.55):(aCls>.5?uSize*1.6:uSize*.9));
   gl_PointSize=clamp(size*uPx*(uScale/-mv.z),1.0,9.0*uPx);
 }`;
 const FS = `varying vec3 vCol; varying float vA;
@@ -120,12 +123,12 @@ function buildScene() {
     const col = SCOL[i];
     const rg = new THREE.BufferGeometry();
     rg.setAttribute("position", new THREE.BufferAttribute(s.pts_own, 3)); rg.setAttribute("aPlaced", new THREE.BufferAttribute(s.pts_placed, 3));
-    rg.setAttribute("aFused", new THREE.BufferAttribute(s.pts_fused, 3)); rg.setAttribute("aBirth", new THREE.BufferAttribute(s.pts_birth, 1));
+    rg.setAttribute("aFused", new THREE.BufferAttribute(s.pts_fused, 3)); rg.setAttribute("aBirth", new THREE.BufferAttribute(s.pts_birth, 1)); if (s.rgb) rg.setAttribute("aRgb", new THREE.BufferAttribute(s.rgb, 4, true));
     rg.boundingSphere = new THREE.Sphere(new THREE.Vector3(), 5000); rg.setDrawRange(0, 0);
     const rp = new THREE.Points(rg, pmat(0, .9, col, false)); W.add(rp); O.radar.push(rp); if (D.refRgb) radarOp();
     // live LiDAR sweep (reference world)
     const sg = new THREE.BufferGeometry(); sg.setAttribute("position", new THREE.BufferAttribute(new Float32Array(s.meta.scan_points * 3), 3)); sg.boundingSphere = new THREE.Sphere(new THREE.Vector3(), 5000);
-    sg.setAttribute("aCls", new THREE.BufferAttribute(new Float32Array(s.meta.scan_points), 1));
+    sg.setAttribute("aCls", new THREE.BufferAttribute(new Float32Array(s.meta.scan_points), 1)); sg.setAttribute("aRgb", new THREE.BufferAttribute(new Uint8Array(4 * s.meta.scan_points), 4, true));
     const sp = new THREE.Points(sg, pmat(2, .85, 0xffffff, true)); W.add(sp); O.scan.push(sp); s.scanIdx = -1;
     // trajectories: past bright, whole run faint
     const lg = new THREE.BufferGeometry(); lg.setAttribute("position", new THREE.BufferAttribute(new Float32Array(s.n * 3), 3));
@@ -249,7 +252,7 @@ canvas.addEventListener("contextmenu", e => e.preventDefault());
 canvas.addEventListener("wheel", e => { e.preventDefault(); ctl.r = clamp(ctl.r * Math.exp(e.deltaY * .0012), 5, maxR); goal = null; }, { passive: false });
 
 /* ---------- camera images (real frames of the session) ---------- */
-const camData = [{}, {}], bmpCache = new Map(); let camWant = "", camShown = "";
+const camData = [{}, {}, {}], bmpCache = new Map(); let camWant = "", camShown = "";
 async function loadCameras() {
   if (D.man.no_camera) { document.body.classList.add("nocam"); S.L.cam = 0; return; }
   for (const [i, s] of D.man.sessions.entries()) {
@@ -435,7 +438,8 @@ function frame(now) {
     O.fan[i].forEach(m => { m.visible = !!S.L.fov && on; });
     const si = clamp(upper(s.scans_t, T) - 1, 0, Math.max(0, s.meta.scans - 1));
     if (s.meta.scans > 0 && si !== s.scanIdx) { s.scanIdx = si; const a = O.scan[i].geometry.attributes.position; a.array.set(s.scans.subarray(si * s.meta.scan_points * 3, (si + 1) * s.meta.scan_points * 3)); a.needsUpdate = true;
-      const ca = O.scan[i].geometry.attributes.aCls; if (s.scans_cls) ca.array.set(s.scans_cls.subarray(si * s.meta.scan_points, (si + 1) * s.meta.scan_points)); else ca.array.fill(0); ca.needsUpdate = true; }
+      const ca = O.scan[i].geometry.attributes.aCls; if (s.scans_cls) ca.array.set(s.scans_cls.subarray(si * s.meta.scan_points, (si + 1) * s.meta.scan_points)); else ca.array.fill(0); ca.needsUpdate = true;
+      const ra = O.scan[i].geometry.attributes.aRgb; if (s.scans_rgb) ra.array.set(s.scans_rgb.subarray(si * 4 * s.meta.scan_points, (si + 1) * 4 * s.meta.scan_points)); ra.needsUpdate = true; }
     O.scan[i].visible = !!S.L.scan && on && s.meta.scans > 0 && T <= s.meta.duration_s + 2;
   });
   lidarPts.visible = !!S.L.lidarmap;
