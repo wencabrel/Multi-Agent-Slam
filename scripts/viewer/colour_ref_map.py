@@ -7,6 +7,9 @@ depth buffer built from the map itself rejects points hidden behind a nearer sur
 Points no image sees keep a zero alpha, and the viewer draws them with the height colours.
 The camera only colours the display; no method reads it.
 
+Super4DR scenes (--rig super4dr) use the camera stream already extracted for the viewer (session_day/cam_color.bin) and
+the motion-based calibration of build_single.py.
+
 usage: python scripts/viewer/colour_ref_map.py --repo . --seq ntu_cp --scene outputs/viewer/ntu_cp \
            --images outputs/phase3/cp/img --image-times outputs/phase3/cp/img_t.npy
 """
@@ -36,8 +39,9 @@ def main() -> None:
     ap.add_argument("--repo", type=Path, default=Path("."))
     ap.add_argument("--seq", required=True)
     ap.add_argument("--scene", type=Path, required=True)
-    ap.add_argument("--images", type=Path, required=True)
-    ap.add_argument("--image-times", type=Path, required=True)
+    ap.add_argument("--rig", choices=["ntu", "super4dr"], default="ntu")
+    ap.add_argument("--images", type=Path, default=None)
+    ap.add_argument("--image-times", type=Path, default=None)
     ap.add_argument("--max-range", type=float, default=35.0)
     ap.add_argument("--image-step", type=int, default=1)
     ap.add_argument("--debug-image", type=Path, default=None)
@@ -45,22 +49,57 @@ def main() -> None:
     repo = a.repo.resolve()
     man = json.loads((a.scene / "manifest.json").read_text())
     ref = np.fromfile(a.scene / man["reference_map"]["file"], "<f4").reshape(-1, 3)
-    cal = repo / "data/ntu4dradlm/calib"
-    v = kv(cal / "calib_livox_to_rgb.txt")
-    Rc, tc = v["R"].reshape(3, 3), v["T"]
-    c = kv(cal / "calib_cam_rgb.txt")
-    K, dist = c["K_00"].reshape(3, 3), c["D_00"][:5]
-    W, H = (int(x) for x in c["S_00"])
     z = np.load(repo / f"outputs/phase65/ref_{a.seq}.npz")
     pt, pT = z["t"], z["T"]
     slerp = Slerp(pt, Rotation.from_matrix(pT[:, :3, :3]))
-    img_t = np.load(a.image_times)
-    names = sorted(a.images.glob("*.jpg"))
-    assert len(names) == len(img_t), (len(names), len(img_t))
+    if a.rig == "super4dr":
+        import importlib.util
+
+        from core.pipeline.datasets.super4dr import R_CANONICAL_FROM_CAR as R_CAN
+
+        sp = importlib.util.spec_from_file_location(
+            "build_single", Path(__file__).resolve().parent / "build_single.py"
+        )
+        bsingle = importlib.util.module_from_spec(sp)
+        sp.loader.exec_module(bsingle)
+        # raw LiDAR frame -> camera: canonical-to-camera rotation after the raw-to-canonical one
+        Rc, tc = np.array(bsingle.SUPER4DR_CAM_R) @ R_CAN, np.zeros(3)
+        f0 = bsingle.SUPER4DR_CAM_F
+        sd = a.scene / "session_day"
+        idx = json.loads((sd / "cam_index.json").read_text())["streams"]["color"]
+        buf = (sd / "cam_color.bin").read_bytes()
+        t0 = float(np.load(repo / f"data/super4dr_bag/{a.seq}/radar.npz")["stamp"][0])
+        img_t = np.array(idx["t"]) + t0
+
+        def load_image(k):
+            return cv2.imdecode(
+                np.frombuffer(buf[idx["off"][k] : idx["off"][k] + idx["len"][k]], np.uint8), 1
+            )
+
+        n_img = len(img_t)
+        H, W = load_image(0).shape[:2]
+        K, dist = np.array([[f0, 0, 320], [0, f0, 240], [0, 0, 1.0]]), np.zeros(5)
+        K[:2] *= W / 640.0
+        K[2, 2] = 1.0
+    else:
+        cal = repo / "data/ntu4dradlm/calib"
+        v = kv(cal / "calib_livox_to_rgb.txt")
+        Rc, tc = v["R"].reshape(3, 3), v["T"]
+        c = kv(cal / "calib_cam_rgb.txt")
+        K, dist = c["K_00"].reshape(3, 3), c["D_00"][:5]
+        W, H = (int(x) for x in c["S_00"])
+        img_t = np.load(a.image_times)
+        names = sorted(a.images.glob("*.jpg"))
+        assert len(names) == len(img_t), (len(names), len(img_t))
+        n_img = len(names)
+
+        def load_image(k):
+            return cv2.imread(str(names[k]))
+
     tree = cKDTree(ref[:, :2])
     best = np.full(len(ref), np.inf, np.float32)
     rgb = np.zeros((len(ref), 4), np.uint8)
-    for k in range(0, len(names), a.image_step):
+    for k in range(0, n_img, a.image_step):
         t = img_t[k]
         if t < pt[0] or t > pt[-1]:
             continue
@@ -85,20 +124,20 @@ def main() -> None:
             zb, np.ones((7, 7), np.uint8)
         )  # a surface hides what lies behind its neighbours
         seen = pc[:, 2] <= zb[vi, ui] + 0.5
-        img = cv2.imread(str(names[k]))
+        img = load_image(k)
         col = img[vi, ui][:, ::-1]
         take = seen & (pc[:, 2] < best[cand])
         best[cand[take]] = pc[take, 2]
         rgb[cand[take], :3] = col[take]
         rgb[cand[take], 3] = 255
-        if a.debug_image is not None and k == len(names) // 2:
+        if a.debug_image is not None and k == n_img // 2:
             dbg = img.copy()
             for (u, w_), cc in zip(uv[seen][::3], col[seen][::3]):
                 cv2.circle(dbg, (int(u), int(w_)), 1, (0, 255, 0), -1)
             cv2.imwrite(str(a.debug_image), dbg)
     rgb.tofile(a.scene / "ref_rgb.u8")
     man["reference_map"]["rgb_file"] = "ref_rgb.u8"
-    man["reference_map"]["rgb_source"] = "RGB camera images projected with the dataset calibration"
+    man["reference_map"]["rgb_source"] = "RGB camera images projected with " + ("the dataset calibration" if a.rig == "ntu" else "the motion-based Super4DR calibration")
     (a.scene / "manifest.json").write_text(json.dumps(man, indent=1))
     print(f"{int((rgb[:, 3] > 0).sum())} of {len(ref)} map points coloured")
 
