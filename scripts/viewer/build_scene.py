@@ -77,6 +77,18 @@ def main() -> None:
         default=None,
         help="entry of outputs/phase7/bytes_super4dr.json (default: '<day> day/night')",
     )
+    ap.add_argument(
+        "--camera-colour",
+        action="store_true",
+        help="colour every radar point from the RGB camera (needs session_day / session_night camera files from "
+        "extract_camera.py already in --out)",
+    )
+    ap.add_argument(
+        "--colours-only",
+        action="store_true",
+        help="with --camera-colour: only write pts_rgb.u8 of each session and add it to the existing manifest (same "
+        "point sampling as the full build, nothing else is rewritten)",
+    )
     a = ap.parse_args()
     repo = a.repo.resolve()
     kd = _load(repo / "experiments/phase65/killer_demo.py", "killer_demo")
@@ -153,7 +165,13 @@ def main() -> None:
         fr = S[i]["frames"]
         n = len(fr["R"])
         pts_src = {k: [] for k in SOURCES}
-        birth = []
+        birth, cols = [], []
+        colourer = None
+        if a.camera_colour:
+            single = _load(Path(__file__).resolve().parent / "build_single.py", "build_single")
+            seq_i = a.day if i == 0 else a.night
+            r0 = float(np.load(repo / f"data/super4dr_bag/{seq_i}/radar.npz")["stamp"][0])
+            colourer = single.make_colourer(repo, sd, t0[i], r0, rig="super4dr")
         for f in range(n):
             Q = fr["pts"][fr["off"][f] : fr["off"][f + 1], :3]
             Q = Q[(Q[:, 2] >= DISPLAY_BAND[0]) & (Q[:, 2] <= DISPLAY_BAND[1])]
@@ -166,6 +184,18 @@ def main() -> None:
                 xy = kd.apply(Rc, tc, kd.place_xy(w[:, :2], Gs[k][i][f]))
                 pts_src[k].append(np.c_[xy, w[:, 2] + zsens[i]].astype(np.float32))
             birth.append(np.full(len(Q), tt[i][f] - t0[i], np.float32))
+            if colourer is not None:
+                cols.append(colourer(Q, tt[i][f] - t0[i]))
+        if cols:
+            np.concatenate(cols).tofile(sd / "pts_rgb.u8")
+        if a.colours_only:
+            mp = a.out / "manifest.json"
+            man = json.loads(mp.read_text())
+            man["sessions"][i]["rgb_file"] = "pts_rgb.u8"
+            mp.write_text(json.dumps(man))
+            if i == 1:
+                return  # nothing else of the scene is rewritten
+            continue
         for k in SOURCES:
             np.concatenate(pts_src[k]).astype("<f4").tofile(sd / f"pts_{k}.f32")
         np.concatenate(birth).astype("<f4").tofile(sd / "pts_birth.f32")
@@ -213,6 +243,7 @@ def main() -> None:
                 "dir": sd.name,
                 "frames": n,
                 "points": npts,
+                **({"rgb_file": "pts_rgb.u8"} if cols else {}),
                 "scans": len(scans),
                 "scan_points": a.scan_points,
                 "duration_s": float(tt[i][-1] - t0[i]),
