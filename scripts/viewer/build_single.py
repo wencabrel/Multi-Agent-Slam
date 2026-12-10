@@ -24,6 +24,56 @@ def _load(path: Path, name: str):
     return m
 
 
+def make_colourer(repo, session_dir, t0, radar_t0, hood_frac=None):
+    """returns f(Q, t) -> uint8 [n, 4]: the RGB camera colour of radar points Q (radar frame) at session time t.
+    Alpha 255 where the point falls inside the image, 0 elsewhere. Calibration: NTU4DRadLM radar-to-RGB and camera intrinsics.
+    """
+    import cv2
+
+    def kv(path):
+        return {
+            ln.split(":")[0].strip(): np.array(ln.split(":", 1)[1].split(), float)
+            for ln in Path(path).read_text().splitlines()
+            if ":" in ln and not ln.startswith("#")
+        }
+
+    cal = repo / "data/ntu4dradlm/calib"
+    v, c = kv(cal / "calib_radar_to_rgb.txt"), kv(cal / "calib_cam_rgb.txt")
+    Rc, tc = v["R"].reshape(3, 3), v["T"]
+    K, dist = c["K_00"].reshape(3, 3), c["D_00"][:5]
+    idx = json.loads((session_dir / "cam_index.json").read_text())["streams"]["color"]
+    ct = np.array(idx["t"])
+    buf = (session_dir / "cam_color.bin").read_bytes()
+    cache = {}
+
+    def colour(Q, t):
+        j = int(np.argmin(np.abs(ct - (t + t0 - radar_t0))))
+        if j not in cache:
+            cache.clear()
+            cache[j] = cv2.imdecode(
+                np.frombuffer(buf[idx["off"][j] : idx["off"][j] + idx["len"][j]], np.uint8), 1
+            )
+        img = cache[j]
+        h, w = img.shape[:2]
+        sc = w / 640.0
+        pc = Q @ Rc.T + tc
+        out = np.zeros((len(Q), 4), np.uint8)
+        ok = pc[:, 2] > 0.5
+        if not ok.any():
+            return out
+        uv, _ = cv2.projectPoints(pc[ok], np.zeros(3), np.zeros(3), K, dist)
+        u, vv = np.round(uv[:, 0, 0] * sc).astype(int), np.round(uv[:, 0, 1] * sc).astype(int)
+        inside = (
+            (u >= 0) & (u < w) & (vv >= 0) & (vv < h * (hood_frac or 1.0))
+        )  # below hood_frac: the car bonnet
+        idx_ok = np.where(ok)[0][inside]
+        out[idx_ok, :3] = img[vv[inside], u[inside]][:, ::-1]
+        out[idx_ok, 3] = 255
+        return out
+
+    return colour
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--repo", type=Path, default=Path("."))
@@ -35,6 +85,12 @@ def main() -> None:
     ap.add_argument("--scan-points", type=int, default=2500)
     ap.add_argument(
         "--max-frames", type=int, default=6000, help="frames are thinned to at most this many"
+    )
+    ap.add_argument(
+        "--camera-colour",
+        action="store_true",
+        help="NTU4DRadLM sequences: colour every radar point from the RGB camera "
+        "(needs session_day/cam_index.json and cam_color.bin from extract_camera.py)",
     )
     a = ap.parse_args()
     repo = a.repo.resolve()
@@ -70,7 +126,18 @@ def main() -> None:
     Rc, tc = kd.umeyama2d(p[:, :2], ref[:, :2])
 
     rng = np.random.default_rng(7)
-    pts, birth = [], []
+    pts, birth, cols = [], [], []
+    colourer = (
+        make_colourer(
+            repo,
+            a.out / "session_day",
+            t0,
+            float(t_all[0]),
+            hood_frac=0.72 if a.seq.startswith("ntu_loop") else None,
+        )
+        if a.camera_colour
+        else None
+    )
     for j, f in enumerate(keep_f):
         Q = static[f]
         Q = Q[(Q[:, 2] >= DISPLAY_BAND[0]) & (Q[:, 2] <= DISPLAY_BAND[1])]
@@ -78,13 +145,21 @@ def main() -> None:
             Q = Q[rng.choice(len(Q), a.per_frame, replace=False)]
         if not len(Q):
             continue
+        if colourer is not None:
+            cols.append(colourer(Q, tt[j] - t0))
         w = Q @ R[j].T + p[j]
-        pts.append(np.c_[kd.apply(Rc, tc, w[:, :2]), w[:, 2] + zsens].astype(np.float32))
+        # height above the sensor from the attitude only: the odometry's own vertical position drifts
+        # (up to ~15 m over 16 min on ntu_nyl), which sank the map below the ground while the
+        # trajectory is drawn at the sensor height
+        zz = (Q @ R[j].T)[:, 2] + zsens
+        pts.append(np.c_[kd.apply(Rc, tc, w[:, :2]), zz].astype(np.float32))
         birth.append(np.full(len(Q), tt[j] - t0, np.float32))
     P = np.concatenate(pts).astype("<f4")
     for k in SOURCES:
         P.tofile(sd / f"pts_{k}.f32")
     np.concatenate(birth).astype("<f4").tofile(sd / "pts_birth.f32")
+    if cols:
+        np.concatenate(cols).tofile(sd / "pts_rgb.u8")
     n = len(tt)
     traj = np.c_[kd.apply(Rc, tc, p[:, :2]), np.full(n, zsens)].astype("<f4")
     head = heading_from_positions(traj).astype("<f4")
@@ -101,7 +176,8 @@ def main() -> None:
     z = np.load(repo / f"data/super4dr_bag/{a.seq}/lidar_imu.npz")
     rng = np.random.default_rng(3)
     scans, scan_t, keep = [], [], {}
-    for f in range(len(r_t)):
+    has_lidar = "lid_pts" in z.files  # some sequences carry the IMU only
+    for f in range(len(r_t) if has_lidar else 0):
         X = z["lid_pts"][z["lid_off"][f] : z["lid_off"][f + 1]].astype(np.float64)
         if len(X) < 50:
             continue
@@ -114,10 +190,10 @@ def main() -> None:
             _, u = np.unique(key, return_index=True)
             for kk, w in zip(key[u], W[u]):
                 keep.setdefault(int(kk), (w, float(z["lid_stamp"][f] - t0)))
-    np.stack(scans).astype("<f4").tofile(sd / "scans.f32")
+    (np.stack(scans) if scans else np.zeros((0, 3))).astype("<f4").tofile(sd / "scans.f32")
     np.array(scan_t, "<f4").tofile(sd / "scans_t.f32")
     # the LiDAR map appears where and when the vehicle has seen it: points sorted by the time of their first observation
-    ref_map = np.array([v[0] for v in keep.values()], np.float32)
+    ref_map = np.array([v[0] for v in keep.values()], np.float32).reshape(-1, 3)
     ref_birth = np.array([v[1] for v in keep.values()], np.float32)
     if len(ref_map) > 400000:
         sel = np.random.default_rng(0).choice(len(ref_map), 400000, replace=False)
@@ -130,12 +206,19 @@ def main() -> None:
     manifest = {
         "scene": a.seq,
         "single": True,
+        **(
+            {}
+            if has_lidar
+            else {"no_fscore": True, "sensor_note": "radar only: no LiDAR scans in this recording"}
+        ),
+        **({} if (sd / "cam_index.json").exists() else {"no_camera": True}),
         "sessions": [
             {
                 "name": a.seq,
                 "dir": sd.name,
                 "frames": n,
                 "points": int(len(P)),
+                **({"rgb_file": "pts_rgb.u8"} if cols else {}),
                 "scans": len(scans),
                 "scan_points": a.scan_points,
                 "duration_s": float(tt[-1] - t0),
@@ -148,8 +231,12 @@ def main() -> None:
             "birth_file": "ref_birth.f32",
             "points": int(len(ref_map)),
             "voxel_m": a.ref_voxel,
-            "ground_z": float(np.percentile(ref_map[:, 2], 3)),
-            "bounds": [ref_map.min(0).tolist(), ref_map.max(0).tolist()],
+            "ground_z": float(np.percentile(ref_map[:, 2], 3)) if len(ref_map) else zsens - 1.8,
+            "bounds": (
+                [ref_map.min(0).tolist(), ref_map.max(0).tolist()]
+                if len(ref_map)
+                else [(P.min(0) - [20, 20, 0]).tolist(), (P.max(0) + [20, 20, 0]).tolist()]
+            ),
         },
         "edges": [],
         "rmse_recomputed_m": {a.seq: {"own": rmse}},

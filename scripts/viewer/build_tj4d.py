@@ -39,6 +39,28 @@ def read_tr(path: Path) -> np.ndarray:
     raise ValueError(f"no Tr_velo_to_cam in {path}")
 
 
+def read_p2(path: Path) -> np.ndarray:
+    for line in path.read_text().splitlines():
+        if line.startswith("P2"):
+            return np.array(line.split(":")[1].split(), float).reshape(3, 4)
+    raise ValueError(f"no P2 in {path}")
+
+
+def colour_points(im: np.ndarray, p2: np.ndarray, tr: np.ndarray, pts: np.ndarray) -> np.ndarray:
+    """RGB of points given in the sensor frame whose Tr_velo_to_cam is `tr`: uint8 [n, 4], alpha 255 where the point is inside the image."""
+    h, w = im.shape[:2]
+    pc = pts.astype(np.float64) @ tr[:3, :3].T + tr[:3, 3]
+    out = np.zeros((len(pts), 4), np.uint8)
+    ok = pc[:, 2] > 0.5
+    uvw = np.c_[pc[ok], np.ones(ok.sum())] @ p2.T
+    u, v = np.round(uvw[:, 0] / uvw[:, 2]).astype(int), np.round(uvw[:, 1] / uvw[:, 2]).astype(int)
+    inside = (u >= 0) & (u < w) & (v >= 0) & (v < h)
+    idx = np.flatnonzero(ok)[inside]
+    out[idx, :3] = im[v[inside], u[inside]][:, ::-1]
+    out[idx, 3] = 255
+    return out
+
+
 def read_labels(path: Path) -> list[tuple[int, np.ndarray, float, float, float, float]]:
     """(class, bottom centre in the camera frame, length, width, height, camera yaw)"""
     out = []
@@ -127,13 +149,22 @@ def main() -> None:
         "correlation": round(float(np.corrcoef(sp_lidar, sp_radar)[0, 1]), 3),
     }
 
-    pts, birth, scans, scans_cls, boxes, jpgs, offs, lens = [], [], [], [], [], [], [], []
+    p2 = read_p2(rad / "calib" / f"{ids[0]:06d}.txt")
+    pts, birth, scans, scans_cls, pts_rgb, scans_rgb, boxes, jpgs, offs, lens = (
+        [] for _ in range(10)
+    )
     keep, pos = {}, 0
     for k, fid in enumerate(ids):
         S = static[k]
+        im_full = cv2.imread(str(img_dir / f"{fid:06d}.png"))
         if len(S) > a.per_frame:
             S = S[rng.choice(len(S), a.per_frame, replace=False)]
         if len(S):
+            pts_rgb.append(
+                colour_points(im_full, p2, tr_r, S)
+                if im_full is not None
+                else np.zeros((len(S), 4), np.uint8)
+            )
             pts.append((S @ T_wr[k, :3, :3].T + T_wr[k, :3, 3]).astype(np.float32))
             birth.append(np.full(len(S), t[k], np.float32))
         L = lid[k].astype(np.float64)
@@ -162,11 +193,23 @@ def main() -> None:
         sel = np.r_[obj, rest]
         scans.append(W[sel])
         scans_cls.append(cls_pt[sel])
+        L_rgb = (
+            colour_points(im_full, p2, tr_l, L)
+            if im_full is not None
+            else np.zeros((len(L), 4), np.uint8)
+        )
+        scans_rgb.append(L_rgb[sel])
         if k % 2 == 0:
             key = bs.voxel_keys(W, a.ref_voxel)
             _, u = np.unique(key, return_index=True)
-            for kk, w in zip(key[u], W[u]):
-                keep.setdefault(int(kk), (w, float(t[k])))
+            for kk, w, ui in zip(key[u], W[u], u):
+                e = keep.get(int(kk))
+                if e is None:
+                    keep[int(kk)] = (w, float(t[k]), L_rgb[ui])
+                elif (
+                    e[2][3] == 0 and L_rgb[ui][3] > 0
+                ):  # first frame whose camera really sees this voxel
+                    keep[int(kk)] = (e[0], e[1], L_rgb[ui])
         for cls, c_cam, ln, w, h, ry in read_labels(rad / "label_2" / f"{fid:06d}.txt"):
             c = T_wr[k] @ cam_to_rad @ c_cam  # bottom centre in the world
             dvec = T_wr[k, :3, :3] @ cam_to_rad[:3, :3] @ np.array([np.cos(ry), 0.0, -np.sin(ry)])
@@ -204,11 +247,16 @@ def main() -> None:
     # the LiDAR map appears where and when the vehicle has seen it: points sorted by the time of their first observation
     ref_map = np.array([v[0] for v in keep.values()], np.float32)
     ref_birth = np.array([v[1] for v in keep.values()], np.float32)
+    ref_rgb = np.array([v[2] for v in keep.values()], np.uint8)  # colour at the first observation
     if len(ref_map) > 400000:
         sel = np.random.default_rng(0).choice(len(ref_map), 400000, replace=False)
         ref_map, ref_birth = ref_map[sel], ref_birth[sel]
+        ref_rgb = ref_rgb[sel]
     order = np.argsort(ref_birth, kind="stable")
     ref_map, ref_birth = ref_map[order], ref_birth[order]
+    ref_rgb[order].tofile(a.out / "ref_rgb.u8")
+    np.concatenate(pts_rgb).tofile(sd / "pts_rgb.u8")
+    np.stack(scans_rgb).tofile(sd / "scans_rgb.u8")
     ref_map.astype("<f4").tofile(a.out / "ref_map.f32")
     ref_birth.astype("<f4").tofile(a.out / "ref_birth.f32")
     if jpgs:
@@ -234,6 +282,8 @@ def main() -> None:
                 "dir": sd.name,
                 "frames": n,
                 "points": int(len(P)),
+                "rgb_file": "pts_rgb.u8",
+                "scans_rgb_file": "scans_rgb.u8",
                 "scans": n,
                 "scan_points": a.lidar_points,
                 "duration_s": float(ft[-1]),
@@ -244,6 +294,7 @@ def main() -> None:
         "reference_map": {
             "file": "ref_map.f32",
             "birth_file": "ref_birth.f32",
+            "rgb_file": "ref_rgb.u8",
             "points": int(len(ref_map)),
             "voxel_m": a.ref_voxel,
             "ground_z": float(np.percentile(ref_map[:, 2], 3)),
