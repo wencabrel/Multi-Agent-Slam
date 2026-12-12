@@ -84,9 +84,11 @@ def make_colourer(repo, session_dir, t0, radar_t0, hood_frac=None, rig="ntu"):
         j = int(np.argmin(np.abs(ct - (t + t0 - radar_t0))))
         if j not in cache:
             cache.clear()
-            cache[j] = cv2.imdecode(
+            im = cv2.imdecode(
                 np.frombuffer(buf[idx["off"][j] : idx["off"][j] + idx["len"][j]], np.uint8), 1
             )
+            # median over a 7x7 patch: a radar point is a ~1 m blob, not a pixel, and one pixel is mostly speckle
+            cache[j] = cv2.medianBlur(im, 7)
         img = cache[j]
         h, w = img.shape[:2]
         sc = w / base_w
@@ -115,6 +117,12 @@ def main() -> None:
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--per-frame", type=int, default=60)
     ap.add_argument("--ref-voxel", type=float, default=0.25)
+    ap.add_argument(
+        "--ref-cap",
+        type=int,
+        default=400000,
+        help="most LiDAR map points kept (random subset above this)",
+    )
     ap.add_argument("--scan-step", type=int, default=4)
     ap.add_argument("--scan-points", type=int, default=2500)
     ap.add_argument(
@@ -125,6 +133,16 @@ def main() -> None:
         action="store_true",
         help="NTU4DRadLM sequences: colour every radar point from the RGB camera "
         "(needs session_day/cam_index.json and cam_color.bin from extract_camera.py)",
+    )
+    ap.add_argument(
+        "--no-lidar",
+        action="store_true",
+        help="ignore the LiDAR scans even if the recording has them (radar-only scene)",
+    )
+    ap.add_argument(
+        "--hide-radar-map",
+        action="store_true",
+        help="start the dashboard with the radar cloud switched off (the coloured LiDAR map is shown instead)",
     )
     a = ap.parse_args()
     repo = a.repo.resolve()
@@ -201,7 +219,9 @@ def main() -> None:
     for k in SOURCES:
         traj.tofile(sd / f"traj_{k}.f32")
         head.tofile(sd / f"head_{k}.f32")
-    ref_xyz = np.c_[ref[:, :2], np.interp(np.clip(tt, r_t[0], r_t[-1]), r_t, r_T[:, 2, 3])]
+    ref_xyz = np.c_[
+        ref[:, :2], np.full(len(tt), zsens)
+    ]  # the reference's own vertical position drifts (tens of m over a loop): drawn at the sensor height like the odometry and the LiDAR map
     ref_xyz.astype("<f4").tofile(sd / "traj_ref.f32")
     (tt - t0).astype("<f4").tofile(sd / "frame_t.f32")
     err = np.linalg.norm(traj[:, :2] - ref[:, :2], axis=1)
@@ -211,27 +231,33 @@ def main() -> None:
     z = np.load(repo / f"data/super4dr_bag/{a.seq}/lidar_imu.npz")
     rng = np.random.default_rng(3)
     scans, scan_t, keep = [], [], {}
-    has_lidar = "lid_pts" in z.files  # some sequences carry the IMU only
+    has_lidar = "lid_pts" in z.files and not a.no_lidar  # some sequences carry the IMU only
+    if has_lidar:  # read each array once: indexing the NpzFile re-reads the whole array every time
+        lid_pts, lid_off, lid_stamp = z["lid_pts"], z["lid_off"], z["lid_stamp"]
     for f in range(len(r_t) if has_lidar else 0):
-        X = z["lid_pts"][z["lid_off"][f] : z["lid_off"][f + 1]].astype(np.float64)
+        X = lid_pts[lid_off[f] : lid_off[f + 1]].astype(np.float64)
         if len(X) < 50:
             continue
-        W = (X @ r_T[f, :3, :3].T + r_T[f, :3, 3]).astype(np.float32)
+        W = X @ r_T[f, :3, :3].T + r_T[f, :3, 3]
+        W[:, 2] += (
+            zsens - r_T[f, 2, 3]
+        )  # the reference's own vertical position drifts (tens of m over a loop): height from attitude only
+        W = W.astype(np.float32)
         if f % a.scan_step == 0:
             scans.append(W[rng.choice(len(W), a.scan_points, replace=len(W) < a.scan_points)])
-            scan_t.append(float(z["lid_stamp"][f] - t0))
+            scan_t.append(float(lid_stamp[f] - t0))
         if f % 2 == 0:
             key = voxel_keys(W, a.ref_voxel)
             _, u = np.unique(key, return_index=True)
             for kk, w in zip(key[u], W[u]):
-                keep.setdefault(int(kk), (w, float(z["lid_stamp"][f] - t0)))
+                keep.setdefault(int(kk), (w, float(lid_stamp[f] - t0)))
     (np.stack(scans) if scans else np.zeros((0, 3))).astype("<f4").tofile(sd / "scans.f32")
     np.array(scan_t, "<f4").tofile(sd / "scans_t.f32")
     # the LiDAR map appears where and when the vehicle has seen it: points sorted by the time of their first observation
     ref_map = np.array([v[0] for v in keep.values()], np.float32).reshape(-1, 3)
     ref_birth = np.array([v[1] for v in keep.values()], np.float32)
-    if len(ref_map) > 400000:
-        sel = np.random.default_rng(0).choice(len(ref_map), 400000, replace=False)
+    if len(ref_map) > a.ref_cap:
+        sel = np.random.default_rng(0).choice(len(ref_map), a.ref_cap, replace=False)
         ref_map, ref_birth = ref_map[sel], ref_birth[sel]
     order = np.argsort(ref_birth, kind="stable")
     ref_map, ref_birth = ref_map[order], ref_birth[order]
@@ -241,6 +267,7 @@ def main() -> None:
     manifest = {
         "scene": a.seq,
         "single": True,
+        **({"hide_radar_map": True} if a.hide_radar_map else {}),
         **(
             {}
             if has_lidar
@@ -263,6 +290,7 @@ def main() -> None:
         ],
         "reference_map": {
             "file": "ref_map.f32",
+            "z_flattened": True,  # map heights are relative to the sensor at the median pose height (colour_ref_map relies on it)
             "birth_file": "ref_birth.f32",
             "points": int(len(ref_map)),
             "voxel_m": a.ref_voxel,

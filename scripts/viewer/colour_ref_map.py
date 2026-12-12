@@ -91,17 +91,40 @@ def main() -> None:
     else:
         cal = repo / "data/ntu4dradlm/calib"
         v = kv(cal / "calib_livox_to_rgb.txt")
-        Rc, tc = v["R"].reshape(3, 3), v["T"]
+        # the stored LiDAR points X' are in the frame of convert_ntu_lidar.py: radar-canonical Xc = R_CAN X' and the raw Livox point is
+        # p_l = Rlr Xc + Tlr (calib_radar_to_livox), so camera <- Livox <- canonical <- stored
+        R_CAN = np.array([[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]])
+        rl = kv(cal / "calib_radar_to_livox.txt")
+        Rlr, Tlr = rl["R"].reshape(3, 3), rl["T"]
+        Rl2c, tl2c = v["R"].reshape(3, 3), v["T"]
+        Rc, tc = Rl2c @ Rlr @ R_CAN, Rl2c @ Tlr + tl2c
         c = kv(cal / "calib_cam_rgb.txt")
         K, dist = c["K_00"].reshape(3, 3), c["D_00"][:5]
         W, H = (int(x) for x in c["S_00"])
-        img_t = np.load(a.image_times)
-        names = sorted(a.images.glob("*.jpg"))
-        assert len(names) == len(img_t), (len(names), len(img_t))
-        n_img = len(names)
+        if (
+            a.images is None
+        ):  # the camera stream already extracted for the viewer (session_day/cam_color.bin)
+            sd = a.scene / "session_day"
+            idx = json.loads((sd / "cam_index.json").read_text())["streams"]["color"]
+            buf = (sd / "cam_color.bin").read_bytes()
+            t0 = float(np.load(repo / f"data/super4dr_bag/{a.seq}/radar.npz")["stamp"][0])
+            img_t = np.array(idx["t"]) + t0
+            n_img = len(img_t)
 
-        def load_image(k):
-            return cv2.imread(str(names[k]))
+            def load_image(k):
+                im = cv2.imdecode(
+                    np.frombuffer(buf[idx["off"][k] : idx["off"][k] + idx["len"][k]], np.uint8), 1
+                )
+                return cv2.resize(im, (W, H)) if im.shape[1] != W else im
+
+        else:
+            img_t = np.load(a.image_times)
+            names = sorted(a.images.glob("*.jpg"))
+            assert len(names) == len(img_t), (len(names), len(img_t))
+            n_img = len(names)
+
+            def load_image(k):
+                return cv2.imread(str(names[k]))
 
     tree = cKDTree(ref[:, :2])
     best = np.full(len(ref), np.inf, np.float32)
@@ -112,6 +135,10 @@ def main() -> None:
             continue
         R = slerp([t]).as_matrix()[0]
         p = np.array([np.interp(t, pt, pT[:, i, 3]) for i in range(3)])
+        if man["reference_map"].get("z_flattened"):
+            p[2] = np.median(
+                pT[:, 2, 3]
+            )  # the map was lifted to the median pose height (build_single.py)
         cand = np.array(tree.query_ball_point(p[:2], a.max_range))
         if len(cand) < 50:
             continue

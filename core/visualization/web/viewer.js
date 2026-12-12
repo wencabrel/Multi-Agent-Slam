@@ -41,11 +41,20 @@ async function load() {
   if (!man.bytes) document.body.classList.add("nobytes");
   if (man.boxes) { document.body.classList.add("frames"); const lg = $("#leg-ref"); if (lg) lg.textContent = "LiDAR map accumulated along the LiDAR odometry"; const lt = $("#lbl-ref"); if (lt) lt.textContent = "LiDAR map (odometry)"; const sm = $("#lbl-ref-small"); if (sm) sm.textContent = ""; common.uFrame.value = 1; }
   if (!man.reference_map.points) document.body.classList.add("noref");
+  if (man.hide_radar_map) {   // scenes that show the coloured LiDAR map (reference frame) instead of the sparse radar cloud: the drawn trajectory is the LiDAR reference path, so it runs on the map
+    D.refFollow = true; S.L.radar = 0; S.L.traj = 1; S.L.reftraj = 0;
+    S.size = 1.3; common.uSize.value = 1.3; common.uMaxPx.value = 3.5; const ps = $("#psize"); if (ps) ps.value = 1.3;   // a dense map seen from a few metres: smaller points keep the structure readable
+    const rc = document.querySelector("[data-l=radar]"); if (rc) rc.checked = false;
+    const rt = document.querySelector("[data-l=reftraj]"); if (rt) rt.checked = false;
+    const tl = document.querySelector("[data-l=traj]"); if (tl) { tl.checked = true; const t = tl.parentElement.lastChild; if (t && t.nodeType === 3) t.textContent = "Trajectory (LiDAR reference path)"; }
+  }
   if (man.sessions.every(s => !s.scans)) document.body.classList.add("noscan"); toLoad = 1 + man.sessions.length * FILES.length;
   if (window.__sceneSel) $("#scene-name").replaceWith(window.__sceneSel); else $("#scene-name").textContent = `${man.scene}`;
   D.ref = new Float32Array(await getBuf(BASE + man.reference_map.file));
   D.refBirth = man.reference_map.birth_file ? new Float32Array(await getBuf(BASE + man.reference_map.birth_file)) : null;   // scenes whose LiDAR map is revealed as it is seen
   if (man.sessions.some(s => s.rgb_file)) { const o = document.createElement("option"); o.value = "3"; o.textContent = man.camera_gray ? "Camera brightness (grayscale)" : "Camera RGB"; o.selected = true; $("#cmode").appendChild(o); S.colour = 3; common.uMode.value = 3; }
+  const sf = man.reference_map.stage_files; D.refStage = sf ? { own: D.ref, placed: new Float32Array(await getBuf(BASE + sf.placed)), fused: new Float32Array(await getBuf(BASE + sf.fused)) } : null;   // the map moves with the Own / Placed / Fused stages, each point carried by the session that saw it
+  if (sf) D.ref = new Float32Array(await getBuf(BASE + sf.own)), D.refStage.own = D.ref;
   D.refRgb = man.reference_map.rgb_file ? new Uint8Array(await getBuf(BASE + man.reference_map.rgb_file)) : null;   // LiDAR map coloured by the RGB camera
   if (D.refRgb || man.sessions.some(s => s.scans_rgb_file)) { const o = document.createElement("option"); o.value = "2"; o.textContent = "Camera colour"; o.selected = true; $("#lcmode").appendChild(o); common.uLMode.value = 2; }
   for (const [i, s] of man.sessions.entries()) {
@@ -57,6 +66,7 @@ async function load() {
     if (man.boxes) { const bb = new Float32Array(await getBuf(`${BASE}${s.dir}/boxes.f32`)); o.boxes = bb; o.nbox = bb.length / 9;
       const rc = await fetch(`${BASE}${s.dir}/scans_cls.u8`, { cache: "no-store" }); if (rc.ok) o.scans_cls = Float32Array.from(new Uint8Array(await rc.arrayBuffer())); }
     if (s.scans_rgb_file) o.scans_rgb = new Uint8Array(await getBuf(`${BASE}${s.dir}/${s.scans_rgb_file}`));
+    if (D.refFollow) { const r = o.traj_ref, h = new Float32Array(o.n); for (let f = 0; f < o.n; f++) { const a = Math.max(0, f - 8), b = Math.min(o.n - 1, f + 8); h[f] = Math.atan2(r[3 * b + 1] - r[3 * a + 1], r[3 * b] - r[3 * a]); } o.head_ref = h; }
     D.sess.push(o);
     progress(`Loaded ${s.name}`);
   }
@@ -71,18 +81,18 @@ const scene = new THREE.Scene();
 const cam = new THREE.PerspectiveCamera(50, 1, .5, 2000); let maxR = 1500;
 const W = new THREE.Group(); W.rotation.x = -PI / 2; scene.add(W);          // world (z up) -> three (y up)
 const w2t = (x, y, z) => new THREE.Vector3(x, z, -y);
-const common = { uStage: { value: 0 }, uTime: { value: 0 }, uSize: { value: 2.6 }, uPx: { value: 1 }, uMode: { value: 0 }, uAgeMax: { value: 120 }, uFreshK: { value: .15 },
+const common = { uStage: { value: 0 }, uTime: { value: 0 }, uSize: { value: 2.6 }, uMaxPx: { value: 9 }, uPx: { value: 1 }, uMode: { value: 0 }, uAgeMax: { value: 120 }, uFreshK: { value: .15 },
                  uScale: { value: 130 }, uGround: { value: 0 }, uHRange: { value: 12 }, uLMode: { value: 1 }, uFrame: { value: 0 }, uPre: { value: 0 } };
 const VS = `
-attribute vec3 aPlaced; attribute vec3 aFused; attribute float aBirth; attribute float aCls; attribute vec4 aRgb;
-uniform float uStage,uTime,uSize,uPx,uMode,uAgeMax,uFreshK,uScale,uGround,uHRange,uKind,uOpacity,uLMode,uFrame,uPre; uniform vec3 uColor;
+attribute vec3 aPlaced; attribute vec3 aFused; uniform float uMapStage; attribute float aBirth; attribute float aCls; attribute vec4 aRgb;
+uniform float uStage,uTime,uSize,uMaxPx,uPx,uMode,uAgeMax,uFreshK,uScale,uGround,uHRange,uKind,uOpacity,uLMode,uFrame,uPre; uniform vec3 uColor;
 varying vec3 vCol; varying float vA;
 vec3 vivid(vec3 c){float l=dot(c,vec3(.299,.587,.114)); c=mix(vec3(l),c,2.6); c=clamp(pow(c,vec3(.7))*1.2,0.,1.); float m=dot(c,vec3(.299,.587,.114)); return clamp(c*max(1.0,.62/max(m,.04)),0.,1.);}   // dark pixels are lifted to a readable level, hue kept
 vec3 ramp(float h){h=clamp(h,0.0,1.0);vec3 a=vec3(.15,.35,.95),b=vec3(.10,.75,.55),c=vec3(.95,.65,.10),d=vec3(.90,.15,.20);
   return h<.33?mix(a,b,h/.33):(h<.66?mix(b,c,(h-.33)/.33):mix(c,d,(h-.66)/.34));}
 void main(){
   vec3 p=position;
-  if(uKind<.5){ p = uStage<1.0 ? mix(position,aPlaced,uStage) : mix(aPlaced,aFused,uStage-1.0); }
+  if(uKind<.5 || (uKind<1.5 && uMapStage>.5)){ p = uStage<1.0 ? mix(position,aPlaced,uStage) : mix(aPlaced,aFused,uStage-1.0); }
   vec4 mv=modelViewMatrix*vec4(p,1.0); gl_Position=projectionMatrix*mv;
   float h=(p.z-uGround)/uHRange; vec3 col; float a=uOpacity; float fresh=0.0;
   if(uKind<.5){
@@ -95,7 +105,7 @@ void main(){
     if(aCls>.5){ col = aCls<1.5?vec3(.96,.72,.24):(aCls<2.5?vec3(1.0,.36,.54):(aCls<3.5?vec3(.38,.90,.63):(aCls<4.5?vec3(.71,.55,1.0):vec3(.9,.93,.97)))); } }
   vCol=col; vA=a;
   float size=uKind<.5?uSize*(1.0+fresh*1.0):(uKind<1.5?uSize*(uLMode>1.5?(aRgb.a>.9?1.15:(aRgb.a>.1?.9:.6)):.55):(aCls>.5?uSize*1.6:uSize*.9));
-  gl_PointSize=clamp(size*uPx*(uScale/-mv.z),1.0,9.0*uPx);
+  gl_PointSize=clamp(size*uPx*(uScale/-mv.z),1.0,uMaxPx*uPx);
 }`;
 const FS = `varying vec3 vCol; varying float vA;
 void main(){vec2 c=gl_PointCoord-.5;float d=dot(c,c);if(d>.25)discard;gl_FragColor=vec4(vCol,smoothstep(.25,.04,d)*vA);}`;
@@ -117,7 +127,8 @@ function buildScene() {
   grid = new THREE.GridHelper(Math.max(600, span * 1.5), Math.round(Math.max(600, span * 1.5) / 5), 0x1b2538, 0x111827); grid.rotation.x = PI / 2; grid.position.set(ground.position.x, ground.position.y, gz); W.add(grid);
   // LiDAR reference map
   const g = new THREE.BufferGeometry(); g.setAttribute("position", new THREE.BufferAttribute(D.ref, 3)); if (D.refRgb) g.setAttribute("aRgb", new THREE.BufferAttribute(D.refRgb, 4, true)); g.boundingSphere = new THREE.Sphere(new THREE.Vector3(), 5000);
-  lidarPts = new THREE.Points(g, pmat(1, .8, 0xffffff, false)); W.add(lidarPts);
+  if (D.refStage) { g.setAttribute("aPlaced", new THREE.BufferAttribute(D.refStage.placed, 3)); g.setAttribute("aFused", new THREE.BufferAttribute(D.refStage.fused, 3)); }
+  lidarPts = new THREE.Points(g, pmat(1, .8, 0xffffff, false)); lidarPts.material.uniforms.uMapStage = { value: D.refStage ? 1 : 0 }; W.add(lidarPts);
   edges = man.edges.map(e => Object.assign({ sa: 0, sb: 1, act: Math.max(e.ta, e.tb) }, e)).sort((x, y) => x.act - y.act);
   D.sess.forEach((s, i) => {
     const col = SCOL[i];
@@ -164,7 +175,7 @@ function buildScene() {
   ctl = { tx: cx, ty: gz, tz: -cy, r: ext * (big > 1 ? 1.5 : 1.0), th: .7, ph: 1.0, home: { tx: cx, tz: -cy, r: ext * (big > 1 ? 1.5 : 1.0) } };
   O.edgeExt = ext;
   // km-scale scenes: the orbit/top views frame the area covered so far, so the map is seen growing along the route
-  O.grow = big > 1 ? SRC.map(k => D.sess.map(s => { const n = s.n, a = s["traj_" + k], c = new Float32Array(4 * n); let x0 = 1e9, x1 = -1e9, y0 = 1e9, y1 = -1e9;
+  O.grow = big > 1 ? SRC.map(k => D.sess.map(s => { const n = s.n, a = D.refFollow ? s.traj_ref : s["traj_" + k], c = new Float32Array(4 * n); let x0 = 1e9, x1 = -1e9, y0 = 1e9, y1 = -1e9;
     for (let f = 0; f < n; f++) { x0 = Math.min(x0, a[3 * f]); x1 = Math.max(x1, a[3 * f]); y0 = Math.min(y0, a[3 * f + 1]); y1 = Math.max(y1, a[3 * f + 1]); c.set([x0, x1, y0, y1], 4 * f); } return c; })) : null;
   setTraj(0); setPreset("orbit");
 }
@@ -204,11 +215,13 @@ function updateBoxes(T) {
 
 /* ---------- stage geometry (CPU): trajectories, vehicles, match lines ---------- */
 function stagePair(stage) { const a = clamp(stage, 0, 2), k = a < 1 ? 0 : 1; return [SRC[k], SRC[k + 1], a - k]; }
-function posAt(i, f, stage, out) {
-  const [A, B, w] = stagePair(stage), s = D.sess[i], a = s["traj_" + A], b = s["traj_" + B];
+function posAt(i, f, stage, out, odo) {
+  const s = D.sess[i];
+  if (D.refFollow && !odo) { out.x = s.traj_ref[3 * f]; out.y = s.traj_ref[3 * f + 1]; out.z = s.traj_ref[3 * f + 2]; return out; }   // the map is in the reference frame: the vehicle and camera ride the reference path
+  const [A, B, w] = stagePair(stage), a = s["traj_" + A], b = s["traj_" + B];
   out.x = a[3 * f] * (1 - w) + b[3 * f] * w; out.y = a[3 * f + 1] * (1 - w) + b[3 * f + 1] * w; out.z = a[3 * f + 2] * (1 - w) + b[3 * f + 2] * w; return out;
 }
-function headAt(i, f, stage) { const [A, B, w] = stagePair(stage), s = D.sess[i]; return lerpAng(s["head_" + A][f], s["head_" + B][f], w); }
+function headAt(i, f, stage) { const s = D.sess[i]; if (D.refFollow) return s.head_ref[f]; const [A, B, w] = stagePair(stage); return lerpAng(s["head_" + A][f], s["head_" + B][f], w); }
 function setTraj(stage) {
   D.sess.forEach((s, i) => { const arr = O.traj[i].geometry.attributes.position.array, p = { x: 0, y: 0, z: 0 };
     for (let f = 0; f < s.n; f++) { posAt(i, f, stage, p); arr[3 * f] = p.x; arr[3 * f + 1] = p.y; arr[3 * f + 2] = p.z + .15; }
