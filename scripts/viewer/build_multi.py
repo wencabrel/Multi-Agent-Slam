@@ -44,6 +44,26 @@ def main() -> None:
     ap.add_argument("--per-frame", type=int, default=60)
     ap.add_argument("--frame-step", type=int, default=2)
     ap.add_argument(
+        "--backend",
+        choices=("se2", "heading_scale"),
+        default="heading_scale",
+        help="heading_scale (default) = heading-bias + per-knot scale field (Table 5b of the paper); se2 = earlier Phase-6 SE(2) drift field, kept for the ablation in Table 5b",
+    )
+    ap.add_argument("--hs-spacing", type=int, default=50)
+    ap.add_argument(
+        "--hs-rate-prior",
+        type=float,
+        default=None,
+        help="rad/s per knot-step; default 3e-4 for NTU, 1e-3 for SNAIL",
+    )
+    ap.add_argument("--hs-scale-prior", type=float, default=0.3)
+    ap.add_argument(
+        "--hs-scale-rate-prior",
+        type=float,
+        default=None,
+        help="per knot-step; default 1e-3 for NTU, 3e-2 for SNAIL",
+    )
+    ap.add_argument(
         "--camera-colour",
         action="store_true",
         help="ntu only: colour the radar points from the RGB camera (needs outputs/viewer/ntu_<loop>/session_day camera files)",
@@ -64,6 +84,50 @@ def main() -> None:
         title = "SNAIL-Radar R + S + D"
     ns = len(names)
     Pb, F = fig.fuse(P, edges)
+    if a.backend == "heading_scale":
+        # replace the SE(2) drift-field fused poses with the heading-bias + per-knot scale field (Table 5b of the paper)
+        from core.consensus.heading_field import optimise_heading
+
+        rr = (
+            a.hs_rate_prior
+            if a.hs_rate_prior is not None
+            else (3e-4 if a.dataset == "ntu" else 1e-3)
+        )
+        sr = (
+            a.hs_scale_rate_prior
+            if a.hs_scale_rate_prior is not None
+            else (1e-3 if a.dataset == "ntu" else 3e-2)
+        )
+        # recover the rigid placement (dx, dy, dth) per session as the SE(2) between odometry and Pb
+        pl_init = []
+        for p0, pb in zip(P, Pb):
+            A = p0[:, :2] - p0[0, :2]
+            B = pb[:, :2] - pb[0, :2]
+            U, _, Vt = np.linalg.svd(A.T @ B)
+            R2 = Vt.T @ U.T
+            if np.linalg.det(R2) < 0:
+                Vt[-1] *= -1
+                R2 = Vt.T @ U.T
+            dth = float(np.arctan2(R2[1, 0], R2[0, 0]))
+            c, s = np.cos(dth), np.sin(dth)
+            dx = pb[0, 0] - (c * p0[0, 0] - s * p0[0, 1])
+            dy = pb[0, 1] - (s * p0[0, 0] + c * p0[0, 1])
+            pl_init.append((dx, dy, dth))
+        E = [ee.Edge(e[0], e[1], e[2], e[3], e[4], *ee.INTER) for e in edges]
+        F = optimise_heading(
+            P,
+            E,
+            a.hs_spacing,
+            times=tkf,
+            placement_init=pl_init,
+            rate_prior=(rr,),
+            scale_prior=(a.hs_scale_prior,),
+            scale_rate_prior=(sr,),
+        )
+        print(
+            f"backend=heading_scale sp={a.hs_spacing} rr={rr} sc={a.hs_scale_prior} sr={sr}",
+            flush=True,
+        )
     a.out.mkdir(parents=True, exist_ok=True)
 
     # ---- alignments (keyframe level): joint on the fused poses for the drawing; the per-source ones for the error tables ----
