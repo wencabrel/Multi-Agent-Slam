@@ -40,8 +40,7 @@ def main() -> None:
             "converged": bool(info["success"]),
             "union_ate_m": ate,
             "per_session_ate_m": {
-                name: own_ate(corrected[i][:, :2], references[i])
-                for i, name in enumerate(NAMES)
+                name: own_ate(corrected[i][:, :2], references[i]) for i, name in enumerate(NAMES)
             },
             "beats_incumbent": bool(ate < REFERENCE_UNION_ATE),
             "solver": info,
@@ -49,7 +48,17 @@ def main() -> None:
         }
         with output.open("a") as stream:
             stream.write(json.dumps(row) + "\n")
-        print(json.dumps({"spacing": spacing, "scale_rate": scale_rate, "ate": ate, "converged": row["converged"]}), flush=True)
+        print(
+            json.dumps(
+                {
+                    "spacing": spacing,
+                    "scale_rate": scale_rate,
+                    "ate": ate,
+                    "converged": row["converged"],
+                }
+            ),
+            flush=True,
+        )
     rows = [json.loads(line) for line in output.read_text().splitlines()]
     if len(rows) == 12:
         best = min((row for row in rows if row["converged"]), key=lambda row: row["union_ate_m"])

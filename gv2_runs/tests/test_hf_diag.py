@@ -1,5 +1,8 @@
 """P0 test: return_diag leaves poses bit-identical; defaults match the repository optimiser; anchor residual slice is correct."""
-import sys, pathlib
+
+import sys
+import pathlib
+
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / "tests"))
 import numpy as np
@@ -16,7 +19,14 @@ def _fixture():
     x1[:, :2] += np.cumsum(np.full((200, 2), 0.002), 0)
     edges = [Edge(0, i, 1, i, np.zeros(3), 0.1, np.radians(0.5)) for i in range(0, 200, 10)]
     edges.append(Edge(0, 5, 1, 150, np.array([30.0, 3.0, 1.0]), 0.1, np.radians(0.5)))  # an outlier
-    kw = dict(spacing=40, times=[t, t], bias_prior=(1e-3,), rate_prior=(1e-4,), scale_prior=(0.1,), scale_rate_prior=(1e-2,))
+    kw = dict(
+        spacing=40,
+        times=[t, t],
+        bias_prior=(1e-3,),
+        rate_prior=(1e-4,),
+        scale_prior=(0.1,),
+        scale_rate_prior=(1e-2,),
+    )
     return [x0.copy(), x1.copy()], edges, kw
 
 
@@ -48,7 +58,9 @@ def test_huber_path_bit_identical():
 
 def test_anchor_slice_and_vectorised_relative():
     poses, edges, kw = _fixture()
-    P, d = optimise_heading_diag(poses, edges, odom_anchor=(0.3, np.radians(1.0), 1), return_diag=True, **kw)
+    P, d = optimise_heading_diag(
+        poses, edges, odom_anchor=(0.3, np.radians(1.0), 1), return_diag=True, **kw
+    )
     rb = d["row_blocks"]
     assert rb["n_anchor"] == 3 * 2 * 199 and rb["n_edges3"] == 3 * len(edges)
     # vectorised relative == scalar relative

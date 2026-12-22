@@ -105,9 +105,7 @@ def optimise_physical(
             )
             j += 1
         for edge, weight in zip(inter, weights):
-            r = relative(
-                corrected[edge.pa][edge.ia], corrected[edge.pb][edge.ib]
-            ) - edge.z
+            r = relative(corrected[edge.pa][edge.ia], corrected[edge.pb][edge.ib]) - edge.z
             out.append(np.sqrt(weight) * _scaled(r, edge.st, edge.sr))
         return np.concatenate(out)
 
@@ -138,7 +136,9 @@ def optimise_physical(
                         np.sqrt(gnc_c2 * mu * (mu + 1) / np.maximum(e2, 1e-12)) - mu,
                     ),
                 )
-                solution = least_squares(residual, xf, max_nfev=max_nfev, x_scale="jac", method=method)
+                solution = least_squares(
+                    residual, xf, max_nfev=max_nfev, x_scale="jac", method=method
+                )
                 xf = solution.x
                 e2 = edge_r2(xf)
                 if np.all((weights == 0) | (weights == 1)) and iteration > 0:
@@ -270,11 +270,7 @@ def optimise_generic(
 
     def knot_nodes(s, node):
         k = knots[s]
-        j = (
-            min(int(np.searchsorted(k, node, side="right") - 1), len(k) - 2)
-            if len(k) > 1
-            else 0
-        )
+        j = min(int(np.searchsorted(k, node, side="right") - 1), len(k) - 2) if len(k) > 1 else 0
         return {offsets[s] + j, offsets[s] + min(j + 1, len(k) - 1)}
 
     residual_rows = odometry_rows + field_rows + placement_rows + gauge_rows + len(inter)
@@ -303,9 +299,7 @@ def optimise_generic(
         for g in knot_nodes(edge.pa, edge.ia) | knot_nodes(edge.pb, edge.ib):
             sparsity[3 * row : 3 * row + 3, 3 * g : 3 * g + 3] = 1
         row += 1
-    free = np.concatenate(
-        [np.arange(3 * offsets[fixed_session] + 3, 3 * offsets[-1])]
-    ).astype(int)
+    free = np.concatenate([np.arange(3 * offsets[fixed_session] + 3, 3 * offsets[-1])]).astype(int)
     sparsity = sparsity[:, free]
 
     def reduced_residual(x_free):

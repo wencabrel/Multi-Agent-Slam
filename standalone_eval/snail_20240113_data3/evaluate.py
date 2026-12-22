@@ -149,13 +149,20 @@ def point_fields(message) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarra
         {
             "names": ["x", "y", "z", "doppler", "intensity", "doppler_std"],
             "formats": ["<f4"] * 6,
-            "offsets": [fields[name] for name in ("x", "y", "z", "doppler", "intensity", "doppler_std")],
+            "offsets": [
+                fields[name] for name in ("x", "y", "z", "doppler", "intensity", "doppler_std")
+            ],
             "itemsize": message.point_step,
         }
     )
     points = np.frombuffer(message.data, dtype=dtype, count=message.width * message.height)
     xyz = np.column_stack([points["x"], points["y"], points["z"]]).astype(np.float64)
-    return xyz, points["doppler"].astype(np.float64), points["intensity"].astype(np.float64), points["doppler_std"].astype(np.float64)
+    return (
+        xyz,
+        points["doppler"].astype(np.float64),
+        points["intensity"].astype(np.float64),
+        points["doppler_std"].astype(np.float64),
+    )
 
 
 def estimate_velocity(xyz: np.ndarray, doppler: np.ndarray) -> tuple[np.ndarray, np.ndarray, float]:
@@ -190,7 +197,11 @@ def estimate_velocity(xyz: np.ndarray, doppler: np.ndarray) -> tuple[np.ndarray,
             break
         keep = updated
     residual = np.abs(xyz / rng[:, None] @ velocity + doppler)
-    return velocity, keep, float(1.4826 * np.median(np.abs(residual[keep] - np.median(residual[keep]))))
+    return (
+        velocity,
+        keep,
+        float(1.4826 * np.median(np.abs(residual[keep] - np.median(residual[keep])))),
+    )
 
 
 def extract() -> None:
@@ -233,7 +244,9 @@ def extract() -> None:
                 velocities.append(velocity)
                 sigmas.append(sigma)
                 counts.append(int(inliers.sum()))
-                selected = inliers & (np.abs(xyz[:, 2]) <= 4.0) & (np.linalg.norm(xyz, axis=1) <= 150.0)
+                selected = (
+                    inliers & (np.abs(xyz[:, 2]) <= 4.0) & (np.linalg.norm(xyz, axis=1) <= 150.0)
+                )
                 static_points = np.column_stack(
                     [xyz[selected], intensity[selected], doppler_std[selected]]
                 ).astype(np.float32)
@@ -278,7 +291,9 @@ def fill_velocity(velocity: np.ndarray) -> np.ndarray:
     if good.sum() < 2:
         raise ValueError("insufficient valid Doppler velocity estimates")
     for axis in range(3):
-        filled[:, axis] = np.interp(np.arange(len(filled)), np.flatnonzero(good), filled[good, axis])
+        filled[:, axis] = np.interp(
+            np.arange(len(filled)), np.flatnonzero(good), filled[good, axis]
+        )
     return filled
 
 
@@ -295,7 +310,14 @@ def integrate_front_end(cache: dict, attitude_mode: str) -> dict:
     if stationary.sum() < 50:
         raise ValueError("insufficient stationary IMU samples")
     gyro_bias = gyro_radar[stationary].mean(axis=0)
-    yaw = np.r_[0.0, np.cumsum(0.5 * ((gyro_radar[:-1, 2] - gyro_bias[2]) + (gyro_radar[1:, 2] - gyro_bias[2])) * np.diff(imu_t))]
+    yaw = np.r_[
+        0.0,
+        np.cumsum(
+            0.5
+            * ((gyro_radar[:-1, 2] - gyro_bias[2]) + (gyro_radar[1:, 2] - gyro_bias[2]))
+            * np.diff(imu_t)
+        ),
+    ]
     yaw_at_radar = np.interp(t, imu_t, yaw)
     quat = cache["imu_quat"] / np.linalg.norm(cache["imu_quat"], axis=1, keepdims=True)
     mti_world = Slerp(imu_t, Rotation.from_quat(quat))(np.clip(t, imu_t[0], imu_t[-1]))

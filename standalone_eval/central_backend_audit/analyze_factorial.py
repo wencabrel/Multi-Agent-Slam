@@ -16,7 +16,9 @@ def main() -> None:
     if not source.exists():
         source = WORK / "factorial_results.jsonl"
     rows = [json.loads(line) for line in source.read_text().splitlines()]
-    keys = [(row["state"], row["physical_prior"], row["residual_audit"], row["loss"]) for row in rows]
+    keys = [
+        (row["state"], row["physical_prior"], row["residual_audit"], row["loss"]) for row in rows
+    ]
     if len(set(keys)) != len(keys):
         raise RuntimeError("duplicate factorial cells")
     converged = [row for row in rows if row.get("converged")]
@@ -41,7 +43,9 @@ def main() -> None:
                 if selected:
                     interactions[f"{first}__{second}"][f"{a}|{b}"] = {
                         "n": len(selected),
-                        "mean_union_ate_m": float(np.mean([row["union_ate_m"] for row in selected])),
+                        "mean_union_ate_m": float(
+                            np.mean([row["union_ate_m"] for row in selected])
+                        ),
                     }
     best = min(converged, key=lambda row: row["union_ate_m"]) if converged else None
     result = {

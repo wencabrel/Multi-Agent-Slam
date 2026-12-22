@@ -25,7 +25,9 @@ def main() -> None:
     parser.add_argument("--workers", type=int, default=1)
     parser.add_argument("--merge", action="store_true")
     args = parser.parse_args()
-    rows = [json.loads(line) for line in (WORK / "factorial_results.jsonl").read_text().splitlines()]
+    rows = [
+        json.loads(line) for line in (WORK / "factorial_results.jsonl").read_text().splitlines()
+    ]
     if args.merge:
         repairs = {}
         for path in (WORK / "repairs").glob("*.json"):
@@ -38,7 +40,15 @@ def main() -> None:
             merged.append(repairs.get(key, row))
         output = WORK / "factorial_results_repaired.jsonl"
         output.write_text("".join(json.dumps(row) + "\n" for row in merged))
-        print(json.dumps({"rows": len(merged), "repairs": len(repairs), "converged": sum(row.get("converged", False) for row in merged)}))
+        print(
+            json.dumps(
+                {
+                    "rows": len(merged),
+                    "repairs": len(repairs),
+                    "converged": sum(row.get("converged", False) for row in merged),
+                }
+            )
+        )
         return
 
     _, placed, references, _, odometry, inter = load_problem()
@@ -98,7 +108,17 @@ def main() -> None:
         else:
             row["repair"] = "unresolved"
         (repair_dir / f"{key}.json").write_text(json.dumps(row) + "\n")
-        print(json.dumps({"cell": key, "converged": row.get("converged"), "repair": row.get("repair"), "ate": row.get("union_ate_m")}), flush=True)
+        print(
+            json.dumps(
+                {
+                    "cell": key,
+                    "converged": row.get("converged"),
+                    "repair": row.get("repair"),
+                    "ate": row.get("union_ate_m"),
+                }
+            ),
+            flush=True,
+        )
 
 
 if __name__ == "__main__":

@@ -54,7 +54,9 @@ def rel_v(A, B):
     """vectorised trajectory_pgo.relative for arrays [M,3]."""
     c, s = np.cos(A[:, 2]), np.sin(A[:, 2])
     d = B[:, :2] - A[:, :2]
-    return np.stack([c * d[:, 0] + s * d[:, 1], -s * d[:, 0] + c * d[:, 1], wrap(B[:, 2] - A[:, 2])], 1)
+    return np.stack(
+        [c * d[:, 0] + s * d[:, 1], -s * d[:, 0] + c * d[:, 1], wrap(B[:, 2] - A[:, 2])], 1
+    )
 
 
 def optimise_heading_diag(
@@ -104,7 +106,16 @@ def optimise_heading_diag(
     def poses_of(x):
         b, sc, pl = unpack(x)
         return [
-            integrate_v(*incs[s][:3], incs[s][3], incs[s][4], ks[s], b[s], pl[s], s_knots=sc[s], long_only=long_only)
+            integrate_v(
+                *incs[s][:3],
+                incs[s][3],
+                incs[s][4],
+                ks[s],
+                b[s],
+                pl[s],
+                s_knots=sc[s],
+                long_only=long_only,
+            )
             for s in range(S)
         ]
 
@@ -169,7 +180,6 @@ def optimise_heading_diag(
     mask_field[:2] = True  # placeholder to keep shape
     bias_cols = np.arange(0, nK)
     scale_cols = np.arange(nK, 2 * nK)
-    plc_cols = np.arange(2 * nK, ndim)
     dead = np.array([], int)
     if freeze in ("bias", "both"):
         dead = np.concatenate([dead, bias_cols])
@@ -226,7 +236,9 @@ def optimise_heading_diag(
                 w[:] = np.where(
                     e2 <= lo,
                     1.0,
-                    np.where(e2 >= hi, 0.0, np.sqrt(gnc_c2 * mu * (mu + 1) / np.maximum(e2, 1e-12)) - mu),
+                    np.where(
+                        e2 >= hi, 0.0, np.sqrt(gnc_c2 * mu * (mu + 1) / np.maximum(e2, 1e-12)) - mu
+                    ),
                 )
                 hold = (it + 1) < release_after  # init counts as continuation solve 0
                 xf, sol, free_last = solve(xf, f"gnc_{it}", mu=mu, hold_field=hold)
@@ -249,7 +261,9 @@ def optimise_heading_diag(
             return res(xx)
 
         cost0 = 0.5 * float(np.sum(res(base) ** 2))
-        sol = least_squares(f, base[free], loss="huber", f_scale=3.0, max_nfev=max_nfev, x_scale="jac")
+        sol = least_squares(
+            f, base[free], loss="huber", f_scale=3.0, max_nfev=max_nfev, x_scale="jac"
+        )
         xf = base.copy()
         xf[free] = sol.x
         free_last = free

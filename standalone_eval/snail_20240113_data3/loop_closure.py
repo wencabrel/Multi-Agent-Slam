@@ -76,7 +76,10 @@ def kabsch(source: np.ndarray, target: np.ndarray) -> tuple[np.ndarray, np.ndarr
 
 
 def register(
-    target: np.ndarray, source: np.ndarray, initial_rotation: np.ndarray, initial_translation: np.ndarray
+    target: np.ndarray,
+    source: np.ndarray,
+    initial_rotation: np.ndarray,
+    initial_translation: np.ndarray,
 ) -> tuple[float, np.ndarray, float, int, float] | None:
     target_image, target_count = raster(target)
     target_fft = np.fft.rfft2(target_image)
@@ -88,9 +91,7 @@ def register(
         source_image, source_count = raster(transformed)
         if source_count < 30:
             continue
-        correlation = np.fft.irfft2(
-            np.fft.rfft2(source_image).conj() * target_fft, s=(256, 256)
-        )
+        correlation = np.fft.irfft2(np.fft.rfft2(source_image).conj() * target_fft, s=(256, 256))
         index = np.unravel_index(np.argmax(correlation), correlation.shape)
         shift = np.asarray(index, dtype=np.int64)
         shift[shift > 128] -= 256
@@ -159,23 +160,21 @@ def detect_loops(cache: dict, estimate: dict, maps: list[np.ndarray]) -> dict:
 def load_loops() -> np.ndarray:
     measurements = np.load(LOOP_FILE)["measurements"]
     accepted = (
-        (measurements[:, 6] >= 800)
-        & (measurements[:, 5] >= 0.025)
-        & (measurements[:, 7] < 0.3)
+        (measurements[:, 6] >= 800) & (measurements[:, 5] >= 0.025) & (measurements[:, 7] < 0.3)
     )
     return measurements[accepted]
 
 
-def solve_pose_graph(estimate: dict, loops: np.ndarray) -> tuple[np.ndarray, np.ndarray, list[float]]:
+def solve_pose_graph(
+    estimate: dict, loops: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, list[float]]:
     count = (len(estimate["t"]) - 1) // KEYFRAME_STRIDE
     indices = np.arange(count) * KEYFRAME_STRIDE
     initial_p = estimate["xy"][indices]
     initial_yaw = np.unwrap(estimate["yaw"])[indices]
     p = initial_p.copy()
     yaw = initial_yaw.copy()
-    odometry = np.column_stack(
-        [initial_p[1:] - initial_p[:-1], initial_yaw[1:] - initial_yaw[:-1]]
-    )
+    odometry = np.column_stack([initial_p[1:] - initial_p[:-1], initial_yaw[1:] - initial_yaw[:-1]])
     initial_rotations = np.stack([rotation(angle) for angle in initial_yaw[:-1]])
     odometry[:, :2] = np.einsum("nji,nj->ni", initial_rotations, odometry[:, :2])
     final_residuals = []
@@ -264,9 +263,7 @@ def reconstruct(estimate: dict, optimized_p: np.ndarray, optimized_yaw: np.ndarr
     initial_yaw = np.unwrap(estimate["yaw"])[indices]
     yaw_correction = optimized_yaw - initial_yaw
     correction_rotations = np.stack([rotation(angle) for angle in yaw_correction])
-    translation_correction = optimized_p - np.einsum(
-        "nij,nj->ni", correction_rotations, initial_p
-    )
+    translation_correction = optimized_p - np.einsum("nij,nj->ni", correction_rotations, initial_p)
     xy = estimate["xy"].copy()
     for k in range(count - 1):
         start = k * KEYFRAME_STRIDE
@@ -275,8 +272,7 @@ def reconstruct(estimate: dict, optimized_p: np.ndarray, optimized_yaw: np.ndarr
             weight = (frame - start) / KEYFRAME_STRIDE
             angle = yaw_correction[k] * (1 - weight) + yaw_correction[k + 1] * weight
             translation = (
-                translation_correction[k] * (1 - weight)
-                + translation_correction[k + 1] * weight
+                translation_correction[k] * (1 - weight) + translation_correction[k + 1] * weight
             )
             xy[frame] = estimate["xy"][frame] @ rotation(angle).T + translation
     tail = (count - 1) * KEYFRAME_STRIDE
