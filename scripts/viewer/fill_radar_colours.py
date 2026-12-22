@@ -31,6 +31,14 @@ def main() -> None:
         default=40.0,
         help="mean measured pixel value below which a session counts as night",
     )
+    ap.add_argument(
+        "--sky",
+        type=float,
+        default=0.72,
+        help="brightness above which a camera colour with little saturation counts as sky (0 = keep all); "
+        "radar elevation is uncertain by a few degrees, so a return from a tree top or a facade can project "
+        "onto the sky; such a point takes the colour of its neighbours instead",
+    )
     a = ap.parse_args()
     mp = a.scene / "manifest.json"
     man = json.loads(mp.read_text())
@@ -48,6 +56,17 @@ def main() -> None:
         d = a.scene / s["dir"]
         P = np.fromfile(d / "pts_fused.f32", "<f4").reshape(-1, 3)
         C = np.fromfile(d / s["rgb_file"], np.uint8).reshape(-1, 4)
+        if a.sky > 0:
+            f = C[:, :3].astype(float) / 255
+            mx, mn = f.max(1), f.min(1)
+            gray = bool(man.get("camera_gray"))
+            skyish = (C[:, 3] == 255) & (mx > (a.sky + 0.08 if gray else a.sky))
+            if not gray:
+                skyish &= (mx - mn) / np.maximum(mx, 1e-3) < 0.18
+            C[skyish] = 0  # not seen: filled from the map / neighbours below
+            print(
+                f"{s['dir']}: {float(skyish.mean()):.3f} of points sampled sky, recoloured from neighbours"
+            )
         seen = C[:, 3] > 0
         if own_only:
             m = C[:, 3] == 255  # measured by the camera

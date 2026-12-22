@@ -43,7 +43,8 @@ def main() -> None:
     for i, s in enumerate(man["sessions"]):
         sd = a.scene / s["dir"]
         z = np.load(
-            repo / f"outputs/p5_snail/cache/snail_{s['name']}_oculii_ro.npz", allow_pickle=True
+            repo / f"outputs/p5_snail/cache/snail_{s['name'].removeprefix('snail_')}_oculii_ro.npz",
+            allow_pickle=True,
         )
         t_all, off, pts_all = z["t"], z["offsets"], z["pts"]
         keep = np.arange(0, len(t_all), a.frame_step)

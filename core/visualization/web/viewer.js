@@ -87,7 +87,7 @@ const VS = `
 attribute vec3 aPlaced; attribute vec3 aFused; uniform float uMapStage; attribute float aBirth; attribute float aCls; attribute vec4 aRgb;
 uniform float uStage,uTime,uSize,uMaxPx,uPx,uMode,uAgeMax,uFreshK,uScale,uGround,uHRange,uKind,uOpacity,uLMode,uFrame,uPre; uniform vec3 uColor;
 varying vec3 vCol; varying float vA;
-vec3 vivid(vec3 c){float l=dot(c,vec3(.299,.587,.114)); c=mix(vec3(l),c,2.6); c=clamp(pow(c,vec3(.7))*1.2,0.,1.); float m=dot(c,vec3(.299,.587,.114)); return clamp(c*max(1.0,.62/max(m,.04)),0.,1.);}   // dark pixels are lifted to a readable level, hue kept
+vec3 vivid(vec3 c){float l=dot(c,vec3(.299,.587,.114)); c=mix(vec3(l),c,1.5); c=clamp(pow(c,vec3(.8))*1.1,0.,1.); float m=dot(c,vec3(.299,.587,.114)); return clamp(c*max(1.0,.45/max(m,.04)),0.,1.);}   // mild saturation boost; dark pixels lifted only to a readable level, so foliage stays green and facades keep their tone
 vec3 ramp(float h){h=clamp(h,0.0,1.0);vec3 a=vec3(.15,.35,.95),b=vec3(.10,.75,.55),c=vec3(.95,.65,.10),d=vec3(.90,.15,.20);
   return h<.33?mix(a,b,h/.33):(h<.66?mix(b,c,(h-.33)/.33):mix(c,d,(h-.66)/.34));}
 void main(){
