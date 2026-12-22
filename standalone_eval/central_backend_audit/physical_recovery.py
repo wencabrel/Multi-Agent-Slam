@@ -98,33 +98,27 @@ def synthetic_case(name, common_mode=False, straight=False, prior=False):
         "straight": straight,
         "planted_bias_rad_s": [values.tolist() for values in planted],
         "estimated_bias_rad_s": info["bias_rad_s"],
-        "bias_rmse_rad_s": float(np.sqrt(np.mean([(estimated_bias[s] + planted[s]) ** 2 for s in range(2)]))),
+        "bias_rmse_rad_s": float(
+            np.sqrt(np.mean([(estimated_bias[s] + planted[s]) ** 2 for s in range(2)]))
+        ),
         "planted_scale": [values.tolist() for values in scales],
         "estimated_scale": info["scale_delta"],
-        "scale_rmse": float(np.sqrt(np.mean([(estimated_scale[s] + scales[s]) ** 2 for s in range(2)]))),
+        "scale_rmse": float(
+            np.sqrt(np.mean([(estimated_scale[s] + scales[s]) ** 2 for s in range(2)]))
+        ),
         "relative_bias_rmse_rad_s": float(
             np.sqrt(
-                np.mean(
-                    (
-                        (estimated_bias[0] - estimated_bias[1])
-                        - (planted[0] - planted[1])
-                    )
-                    ** 2
-                )
+                np.mean(((estimated_bias[0] - estimated_bias[1]) - (planted[0] - planted[1])) ** 2)
             )
         ),
         "relative_scale_rmse": float(
             np.sqrt(
-                np.mean(
-                    (
-                        (estimated_scale[0] - estimated_scale[1])
-                        + (scales[0] - scales[1])
-                    )
-                    ** 2
-                )
+                np.mean(((estimated_scale[0] - estimated_scale[1]) + (scales[0] - scales[1])) ** 2)
             )
         ),
-        "final_position_rmse_m": float(np.sqrt(np.mean([(corrected[s][:, :2] - truth[:, :2]) ** 2 for s in range(2)]))),
+        "final_position_rmse_m": float(
+            np.sqrt(np.mean([(corrected[s][:, :2] - truth[:, :2]) ** 2 for s in range(2)]))
+        ),
         "observability": jacobian_rank(jacobian),
         "solver_success": info["success"],
         "relative_optimality": info["relative_optimality"],
@@ -211,7 +205,11 @@ def main() -> None:
         synthetic_case("common_mode_relative_edges", common_mode=True, prior=False),
         synthetic_case("straight_route", straight=True, prior=False),
     ]
-    imu = extract_real_imu() if args.extract_real else json.loads((WORK / "real_imu_measurements.json").read_text())
+    imu = (
+        extract_real_imu()
+        if args.extract_real
+        else json.loads((WORK / "real_imu_measurements.json").read_text())
+    )
     result = {
         "synthetic": cases,
         "real_independent_measurements": real_comparison(imu),

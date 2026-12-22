@@ -20,9 +20,7 @@ def main() -> None:
     frozen = json.loads((WORK / "frozen_routes_result.json").read_text())["results"]
     fused = [row for row in frozen if row["status"] == "fused"]
     methods = ("placement", "generic", "physical")
-    arrays = {
-        method: np.array([row["mean_ate_m"][method] for row in fused]) for method in methods
-    }
+    arrays = {method: np.array([row["mean_ate_m"][method] for row in fused]) for method in methods}
     rng = np.random.default_rng(21)
     indices = rng.integers(0, len(fused), size=(20000, len(fused)))
     result = {
@@ -36,7 +34,11 @@ def main() -> None:
     for method in methods:
         samples = arrays[method][indices].mean(axis=1)
         result["bootstrap"][method] = interval(samples)
-    for first, second in (("physical", "placement"), ("physical", "generic"), ("generic", "placement")):
+    for first, second in (
+        ("physical", "placement"),
+        ("physical", "generic"),
+        ("generic", "placement"),
+    ):
         observed = arrays[first] - arrays[second]
         samples = observed[indices].mean(axis=1)
         result["paired_differences"][f"{first}-{second}"] = {

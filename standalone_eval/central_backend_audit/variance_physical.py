@@ -100,8 +100,7 @@ def estimate(placed, times, initial_edges, validation_edges=None, max_iterations
             "corrected": corrected,
             "kept_edges": int(keep.sum()),
             "sigmas": {
-                name: [value[0], float(np.degrees(value[1]))]
-                for name, value in sigmas.items()
+                name: [value[0], float(np.degrees(value[1]))] for name, value in sigmas.items()
             },
             "max_abs_log_scale_change": float(max(changes)),
             "solver_success": info["success"],

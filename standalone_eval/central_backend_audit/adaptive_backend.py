@@ -57,7 +57,10 @@ def main() -> None:
             continue
         train = [edge for edge in edges if fold_of(edge) != fold]
         test = [edge for edge in edges if fold_of(edge) == fold]
-        print(f"CV spacing={spacing} scale_rate={scale_rate} fold={fold} train={len(train)} test={len(test)}", flush=True)
+        print(
+            f"CV spacing={spacing} scale_rate={scale_rate} fold={fold} train={len(train)} test={len(test)}",
+            flush=True,
+        )
         try:
             corrected, info = optimise_physical(
                 placed,
@@ -95,7 +98,9 @@ def main() -> None:
         return
     candidates = []
     for spacing, scale_rate in itertools.product(SPACINGS, SCALE_RATES):
-        selected = [row for row in rows if row["spacing"] == spacing and row["scale_rate"] == scale_rate]
+        selected = [
+            row for row in rows if row["spacing"] == spacing and row["scale_rate"] == scale_rate
+        ]
         if len(selected) != FOLDS or not all(row["solver"]["success"] for row in selected):
             continue
         scores = [row["held_out"] for row in selected]
@@ -103,9 +108,13 @@ def main() -> None:
             {
                 "spacing": spacing,
                 "scale_rate": scale_rate,
-                "cv_median_sigma_r2": float(np.mean([score["median_sigma_r2"] for score in scores])),
+                "cv_median_sigma_r2": float(
+                    np.mean([score["median_sigma_r2"] for score in scores])
+                ),
                 "cv_p90_sigma_r2": float(np.mean([score["p90_sigma_r2"] for score in scores])),
-                "cv_trimmed_mean_sigma_r2": float(np.mean([score["trimmed_mean_sigma_r2"] for score in scores])),
+                "cv_trimmed_mean_sigma_r2": float(
+                    np.mean([score["trimmed_mean_sigma_r2"] for score in scores])
+                ),
                 "folds": selected,
             }
         )
@@ -127,7 +136,9 @@ def main() -> None:
     result = {
         "selection_metric": "mean of fold-level trimmed mean held-out sigma-normalised residual squared",
         "selection_uses_ground_truth": False,
-        "candidate_summary": [{k: v for k, v in candidate.items() if k != "folds"} for candidate in candidates],
+        "candidate_summary": [
+            {k: v for k, v in candidate.items() if k != "folds"} for candidate in candidates
+        ],
         "selected": {k: v for k, v in best.items() if k != "folds"},
         "converged": bool(info["success"]),
         "union_ate_m": ate,

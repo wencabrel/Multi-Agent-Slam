@@ -28,11 +28,17 @@ def main() -> None:
     parser.add_argument("--seeds", type=int, default=6)
     args = parser.parse_args()
     if args.summarize:
-        rows = [json.loads(line) for line in (WORK / "robustness_trials.jsonl").read_text().splitlines()]
+        rows = [
+            json.loads(line) for line in (WORK / "robustness_trials.jsonl").read_text().splitlines()
+        ]
         summary = {}
         for config in ("physical", "physical_audit", "generic"):
             for fraction in (0.0, 0.2, 0.4):
-                selected = [row for row in rows if row["config"] == config and row["wrong_fraction"] == fraction]
+                selected = [
+                    row
+                    for row in rows
+                    if row["config"] == config and row["wrong_fraction"] == fraction
+                ]
                 values = np.array([row["union_ate_m"] for row in selected])
                 summary[f"{config}|{fraction}"] = {
                     "trials": len(selected),
@@ -55,7 +61,9 @@ def main() -> None:
         for line in output.read_text().splitlines():
             row = json.loads(line)
             completed.add((row["config"], row["wrong_fraction"], row["seed"]))
-    trials = [(0.0, 0)] + [(fraction, seed) for fraction in (0.2, 0.4) for seed in range(args.seeds)]
+    trials = [(0.0, 0)] + [
+        (fraction, seed) for fraction in (0.2, 0.4) for seed in range(args.seeds)
+    ]
     for fraction, seed in trials:
         if (args.config, fraction, seed) in completed:
             continue

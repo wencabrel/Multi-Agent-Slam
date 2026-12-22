@@ -77,7 +77,9 @@ def candidates(query_windows, database_windows, distances, geometry):
             result.append((float(score), int(candidate), transform))
         result.sort(key=lambda item: -item[0])
         for score, candidate, transform in result[:5]:
-            transform = refine_transform(query_windows[query], database_windows[candidate], transform)
+            transform = refine_transform(
+                query_windows[query], database_windows[candidate], transform
+            )
             z = np.array(
                 [transform[0, 2], transform[1, 2], np.arctan2(transform[1, 0], transform[0, 0])]
             )
@@ -131,7 +133,10 @@ def place_by_votes(poses, hypotheses, tolerance_m=10.0, tolerance_deg=8.0):
     translation_final = (
         target[selected, :2]
         - np.stack(
-            [c * current[selected, 0] - s * current[selected, 1], s * current[selected, 0] + c * current[selected, 1]],
+            [
+                c * current[selected, 0] - s * current[selected, 1],
+                s * current[selected, 0] + c * current[selected, 1],
+            ],
             axis=1,
         )
     ).mean(axis=0)
@@ -162,10 +167,10 @@ def main() -> None:
             distances = 1.0 - features_a @ features_b.T
             local = 0 if ia == a else 1
             other = 1 - local
-            found = candidates(windows_points(sa, 128), windows_points(sb, 128), distances, geometry)
-            hypotheses.extend(
-                (other, int(k), local, int(q), z, score) for q, k, z, score in found
+            found = candidates(
+                windows_points(sa, 128), windows_points(sb, 128), distances, geometry
             )
+            hypotheses.extend((other, int(k), local, int(q), z, score) for q, k, z, score in found)
         poses = [sessions[a]["pose"].copy(), sessions[b]["pose"].copy()]
         placed, support, selected = place_by_votes(poses, hypotheses)
         result = {"pair": pair_names, "hypotheses": len(hypotheses), "support": support}
@@ -177,7 +182,10 @@ def main() -> None:
         times = [sessions[a]["t"], sessions[b]["t"]]
         edges = [Edge(e[0], e[1], e[2], e[3], e[4], 1.39, np.radians(0.91)) for e in selected]
         odometry = [
-            [(k, k + 1, relative(p[k], p[k + 1]), 0.141, np.radians(0.578)) for k in range(len(p) - 1)]
+            [
+                (k, k + 1, relative(p[k], p[k + 1]), 0.141, np.radians(0.578))
+                for k in range(len(p) - 1)
+            ]
             for p in poses
         ]
         physical, physical_info = optimise_physical(
@@ -186,19 +194,24 @@ def main() -> None:
         generic, generic_info = optimise_generic(
             placed, odometry, edges, 50, field_prior=(10.0, np.radians(1.0)), loss="gnc"
         )
-        refs, valids = zip(*(reference(name, sessions[i]["t"]) for i, name in zip((a, b), pair_names)))
+        refs, valids = zip(
+            *(reference(name, sessions[i]["t"]) for i, name in zip((a, b), pair_names))
+        )
         result.update(
             {
                 "status": "fused",
                 "edges": len(edges),
                 "placement_ate_m": {
-                    pair_names[i]: own_ate(placed[i][valids[i], :2], refs[i][valids[i]]) for i in range(2)
+                    pair_names[i]: own_ate(placed[i][valids[i], :2], refs[i][valids[i]])
+                    for i in range(2)
                 },
                 "generic_ate_m": {
-                    pair_names[i]: own_ate(generic[i][valids[i], :2], refs[i][valids[i]]) for i in range(2)
+                    pair_names[i]: own_ate(generic[i][valids[i], :2], refs[i][valids[i]])
+                    for i in range(2)
                 },
                 "physical_ate_m": {
-                    pair_names[i]: own_ate(physical[i][valids[i], :2], refs[i][valids[i]]) for i in range(2)
+                    pair_names[i]: own_ate(physical[i][valids[i], :2], refs[i][valids[i]])
+                    for i in range(2)
                 },
                 "generic_converged": bool(generic_info["success"]),
                 "physical_converged": bool(physical_info["success"]),

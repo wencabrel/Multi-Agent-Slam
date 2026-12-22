@@ -82,11 +82,7 @@ def load_problem():
     placed = place_sessions(poses, edges)
     inter = [Edge(e[0], e[1], e[2], e[3], e[4], *INTER_SIGMA) for e in edges]
     odometry = [
-        [
-            (k, k + 1, relative(p[k], p[k + 1]), *ODO_SIGMA)
-            for k in range(len(p) - 1)
-        ]
-        for p in poses
+        [(k, k + 1, relative(p[k], p[k + 1]), *ODO_SIGMA) for k in range(len(p) - 1)] for p in poses
     ]
     return poses, placed, references, times, odometry, inter
 
@@ -168,17 +164,11 @@ def residual_metrics(poses, edges):
     )
     norms = np.linalg.norm(residuals, axis=1)
     translation = np.array(
-        [
-            relative(poses[e.pa][e.ia], poses[e.pb][e.ib])[:2] - e.z[:2]
-            for e in edges
-        ]
+        [relative(poses[e.pa][e.ia], poses[e.pb][e.ib])[:2] - e.z[:2] for e in edges]
     )
     translation_norm = np.linalg.norm(translation, axis=1)
     rotation = np.array(
-        [
-            wrap(relative(poses[e.pa][e.ia], poses[e.pb][e.ib])[2] - e.z[2])
-            for e in edges
-        ]
+        [wrap(relative(poses[e.pa][e.ia], poses[e.pb][e.ib])[2] - e.z[2]) for e in edges]
     )
     return {
         "sigma_residual_median": float(np.median(norms)),

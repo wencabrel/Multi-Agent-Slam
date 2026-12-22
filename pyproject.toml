@@ -17,6 +17,9 @@ exclude = ["extracted/upstream", "figure_scripts", "scratchpad"]
 # experiments/ are one-off analysis scripts written in a dense one-line style that produced the recorded results: they are not restyled or edited for lint (a rewrite could change a result); core/, adapters/, tests/ and scripts/ are linted and formatted in full
 "experiments/**" = ["E401", "E402", "E701", "E702", "E731", "E741", "F401", "F841", "F541"]
 "tests/**" = ["E402", "E701", "E702", "E731", "E741"]
+# gv2_runs/ and standalone_eval/ are experiment drivers: they set OMP_NUM_THREADS / sys.path before importing numpy and the repo, so imports are not at the top of the file
+"gv2_runs/**" = ["E402"]
+"standalone_eval/**" = ["E402"]
 
 [tool.black]
 line-length = 100

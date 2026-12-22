@@ -10,7 +10,17 @@ from core.fusion.cluster_matching import refine_transform
 
 REPO = Path(__file__).resolve().parents[2]
 W7 = (-3, -2, -1, 0, 1, 2, 3)
-PAIRS = (("R", "S"), ("S", "R"), ("R", "D"), ("D", "R"), ("S", "D"), ("D", "S"), ("R", "R"), ("S", "S"), ("D", "D"))
+PAIRS = (
+    ("R", "S"),
+    ("S", "R"),
+    ("R", "D"),
+    ("D", "R"),
+    ("S", "D"),
+    ("D", "S"),
+    ("R", "R"),
+    ("S", "S"),
+    ("D", "D"),
+)
 K_CAND = 30
 N_BEST = 5
 AGREE_M = 10.0
